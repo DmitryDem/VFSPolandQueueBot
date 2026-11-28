@@ -27,7 +27,7 @@ import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 
-from src import db
+from src import db, watermark
 
 VELOCITY_WINDOW_DAYS = 14   # окно для скорости очереди
 WAIT_WINDOW_DAYS = 60       # окно «свежих» приглашений для медианного ожидания
@@ -903,10 +903,7 @@ def _render_city_wait_front(label: str, entries: list[tuple[str, int, int | None
              color=INK2, fontsize=8)
     fig.text(0.985, 0.012, BOT_TAG, color=INK2, fontsize=8, ha="right")
     fig.tight_layout(rect=(0, 0.11, 1, 1))  # место под легенды и подпись
-    tmp = NamedTemporaryFile(suffix=".png", delete=False)
-    fig.savefig(tmp.name, facecolor=SURFACE)
-    plt.close(fig)
-    return tmp.name
+    return _save_fig(fig)
 
 
 def wait_by_city_charts(
@@ -1139,15 +1136,21 @@ def _style(ax, title: str) -> None:
     ax.set_axisbelow(True)
 
 
+def _save_fig(fig) -> str:
+    """PNG во временный файл + водяной знак vfsstats.by (см. src/watermark.py)."""
+    tmp = NamedTemporaryFile(suffix=".png", delete=False)
+    tmp.close()
+    fig.savefig(tmp.name, facecolor=SURFACE)
+    plt.close(fig)
+    return watermark.stamp_file(tmp.name)
+
+
 def _save(fig, footnote: str | None = None) -> str:
     if footnote:
         fig.text(0.055, 0.012, footnote, color=INK2, fontsize=8)
     fig.text(0.985, 0.012, BOT_TAG, color=INK2, fontsize=8, ha="right")
     fig.tight_layout(rect=(0, 0.045, 1, 1))
-    tmp = NamedTemporaryFile(suffix=".png", delete=False)
-    fig.savefig(tmp.name, facecolor=SURFACE)
-    plt.close(fig)
-    return tmp.name
+    return _save_fig(fig)
 
 
 def _fig(h: float = 4.6):

@@ -5,21 +5,19 @@
 водяной знак vfsstats.by, снизу — плашка с сайтом и ботом: сводку копируют в другие чаты без
 указания источника, картинку с водяным знаком так просто не перепечатать.
 
-Шрифт — DejaVu Sans из комплекта matplotlib: одинаков локально и на сервере, без системных зависимостей.
+Водяной знак и шрифт (DejaVu Sans из комплекта matplotlib) — в src/watermark.py.
 """
 from __future__ import annotations
 
-import os
 from datetime import date, timedelta
 from tempfile import NamedTemporaryFile
 
-import matplotlib
 from PIL import Image, ImageDraw, ImageFont
 
-from src import stats
+from src import stats, watermark
+from src.watermark import SITE
 
-SITE = "vfsstats.by"
-_FONT_DIR = os.path.join(matplotlib.get_data_path(), "fonts", "ttf")
+_font = watermark.font
 
 # палитра — как у графиков (светлая тема)
 BG = (252, 252, 251)
@@ -54,10 +52,6 @@ FOOTER_H = 112
 COLS = (PAD, 420, 730, 910)
 
 
-def _font(size: int, bold: bool = False) -> ImageFont.FreeTypeFont:
-    return ImageFont.truetype(os.path.join(_FONT_DIR, "DejaVuSans-Bold.ttf" if bold else "DejaVuSans.ttf"), size)
-
-
 def _fmt(d: date | None) -> str:
     return d.strftime("%d.%m") if d else "—"
 
@@ -69,23 +63,6 @@ def _next_wave(interval: int, anchor: date, today: date) -> date:
     if delta < 0:
         return anchor
     return anchor + timedelta(days=((delta // interval) + 1) * interval)
-
-
-def _watermark(img: Image.Image, alpha: int = 44) -> Image.Image:
-    """Диагональная сетка полупрозрачных надписей SITE по всему полю."""
-    base = img.convert("RGBA")
-    overlay = Image.new("RGBA", base.size, (0, 0, 0, 0))
-    f = _font(56, bold=True)
-    tw = int(f.getlength(SITE)) + 40
-    tile = Image.new("RGBA", (tw, 96), (0, 0, 0, 0))
-    ImageDraw.Draw(tile).text((20, 10), SITE, font=f, fill=(*BLUE, alpha))
-    tile = tile.rotate(-24, expand=True, resample=Image.BICUBIC)
-    sx, sy = tile.size[0] + 150, tile.size[1] + 50
-    for row, y in enumerate(range(-sy, base.size[1] + sy, sy)):
-        off = sx // 2 if row % 2 else 0
-        for x in range(-sx, base.size[0] + sx, sx):
-            overlay.alpha_composite(tile, (x + off, y))
-    return Image.alpha_composite(base, overlay).convert("RGB")
 
 
 def _footer(d: ImageDraw.ImageDraw, y: int, today: date) -> None:
@@ -160,7 +137,7 @@ def render_district_card(title: str, cities: list[str], visa_types: dict[str, st
            font=_font(19), fill=INK2)
     d.text((PAD, y + 30), "ожидание — медиана дней от постановки до письма · записи до — последние слоты в ВЦ",
            font=_font(19), fill=INK2)
-    img = _watermark(img)
+    img = watermark.stamp(img)
     _footer(ImageDraw.Draw(img), height - FOOTER_H, today)
     tmp = NamedTemporaryFile(suffix=".png", delete=False)
     img.save(tmp.name, optimize=True)
