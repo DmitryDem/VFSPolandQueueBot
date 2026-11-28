@@ -15,7 +15,7 @@ from aiogram.types import (
 )
 from dotenv import load_dotenv
 
-from src import db, stats
+from src import cards, db, stats
 from src.admin_flow import _redraw_public
 from src.admin_flow import router as admin_router
 from src.browse_flow import router as browse_router
@@ -86,11 +86,12 @@ async def daily_summary_loop(bot: Bot) -> None:
         except Exception:
             log.exception("Ошибка автоснятия пометок «вне очереди»")
         try:
-            text = stats.build_daily_summary(CITIES, VISA_TYPES)
+            text = stats.build_daily_summary(CITIES, VISA_TYPES, with_rows=False)
             if not text:
                 log.info("Ежедневная сводка пропущена: данных нет")
                 continue
-            paths = _render_ranking_charts()
+            # карточки по округам с водяным знаком (цифры по городам) + рейтинги городов
+            paths = cards.render_district_cards(CITIES, VISA_TYPES) + _render_ranking_charts()
             channel_kb = InlineKeyboardMarkup(inline_keyboard=[[
                 InlineKeyboardButton(text="💬 Обсуждение и анкета — в группе", url=GROUP_URL)
             ]])
@@ -179,12 +180,13 @@ async def _publish_summary(bot: Bot, text: str, chart_paths: list[str],
     """
     for chunk in _split_message(text):
         await bot.send_message(chat_id=chat_id, message_thread_id=thread_id, text=chunk)
-    if chart_paths:
-        if len(chart_paths) == 1:
+    for i in range(0, len(chart_paths), 10):  # медиагруппа — не больше 10 фото
+        chunk = chart_paths[i:i + 10]
+        if len(chunk) == 1:
             await bot.send_photo(chat_id=chat_id, message_thread_id=thread_id,
-                                 photo=FSInputFile(chart_paths[0]))
+                                 photo=FSInputFile(chunk[0]))
         else:
-            media = [InputMediaPhoto(media=FSInputFile(p)) for p in chart_paths]
+            media = [InputMediaPhoto(media=FSInputFile(p)) for p in chunk]
             await bot.send_media_group(chat_id=chat_id, message_thread_id=thread_id, media=media)
     if reply_markup:
         await bot.send_message(

@@ -975,8 +975,11 @@ def render_wait_by_city_charts(
 
 
 def build_daily_summary(
-    cities: list[str], visa_types: dict[str, str], today: date | None = None
+    cities: list[str], visa_types: dict[str, str], today: date | None = None,
+    with_rows: bool = True,
 ) -> str | None:
+    """Текст ежедневной сводки. with_rows=False — только дата и расписание раздач:
+    цифры по городам в этом режиме уходят на карточки-картинки (src/cards.py)."""
     today = today or date.today()
     lines = [f"📊 <b>Сводка очереди на {_fmt(today)}</b>", ""]
     forecast = build_wave_forecast(cities, today)
@@ -990,6 +993,8 @@ def build_daily_summary(
             if s.total == 0:
                 continue
             has_data = True
+            if not with_rows:
+                continue
             parts = []  # число анкет убрано (2026-10-01): читателю важны сроки и фронт
             if s.median_wait is not None:
                 parts.append(f"медиана {s.median_wait} дн.")
@@ -1003,7 +1008,10 @@ def build_daily_summary(
             lines.append(f"• <b>{city}, {label}</b>: {', '.join(parts) or 'писем пока нет'}")
     if not has_data:
         return None
-    lines.append("")
+    if with_rows:
+        lines.append("")
+    else:
+        lines.append("🗂 <b>Очередь по городам и типам виз — на карточках ниже.</b>")
     lines.append(f"Подробнее и графики — /stats в личке с ботом. {BOT_TAG}")
     return "\n".join(lines)
 
