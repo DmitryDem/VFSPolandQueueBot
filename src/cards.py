@@ -4,9 +4,9 @@
 «очередь дошла до», медиана ожидания письма, «записи в ВЦ до». По всему полю — диагональный
 водяной знак vfsstats.by, снизу — плашка с сайтом и ботом: сводку копируют в другие чаты без
 указания источника, картинку с водяным знаком так просто не перепечатать.
-Упоминания источника стоят и внутри контента (надзаголовок, подпись у каждого города, строка
-«Источник» под таблицей): картинки распознают ИИ в текст и постят как свой — пусть источник
-уезжает вместе с цифрами, а вырезать его приходится построчно.
+Упоминания источника стоят и внутри контента (надзаголовок, плашка раздачи, подпись у каждого
+города, строка «Источник» под таблицей): картинки распознают ИИ в текст и постят как свой —
+пусть источник уезжает вместе с цифрами, а вырезать его приходится построчно.
 
 Водяной знак и шрифт (DejaVu Sans из комплекта matplotlib) — в src/watermark.py.
 """
@@ -116,7 +116,7 @@ def render_district_card(title: str, cities: list[str], visa_types: dict[str, st
     if next_wave:
         label = ("раздача приглашений сегодня" if next_wave == today
                  else f"ближайшая раздача: {_WD[next_wave.weekday()]} {next_wave.strftime('%d.%m')}")
-        _pill(d, PAD, 168, label, _font(24, bold=True))
+        _pill(d, PAD, 168, f"{label} · расписание на {SITE}", _font(24, bold=True))
 
     hf = _font(19)
     for x, t in zip(COLS, ("ТИП ВИЗЫ", "ОЧЕРЕДЬ ДОШЛА ДО", "ОЖИДАНИЕ", "ЗАПИСИ ДО")):
@@ -127,7 +127,7 @@ def render_district_card(title: str, cities: list[str], visa_types: dict[str, st
         d.rounded_rectangle((PAD - 16, y, W - PAD + 16, y + 96 + ROW_H * len(rs) + 8),
                             radius=18, fill=CARD, outline=LINE, width=2)
         d.text((PAD + 8, y + 22), _CITY_TITLE.get(city, city), font=_font(40, bold=True), fill=INK)
-        src, sf = f"по данным {SITE}", _font(20)
+        src, sf = f"данные участников {GROUP_TAG}", _font(20)
         d.text((W - PAD - 8 - sf.getlength(src), y + 38), src, font=sf, fill=INK3)
         y += 84
         for visa, s in rs:
