@@ -91,18 +91,25 @@ async def daily_summary_loop(bot: Bot) -> None:
                 log.info("Ежедневная сводка пропущена: данных нет")
                 continue
             # карточки по округам с водяным знаком (цифры по городам) + рейтинги городов
-            paths = cards.render_district_cards(CITIES, VISA_TYPES) + _render_ranking_charts()
+            card_paths = cards.render_district_cards(CITIES, VISA_TYPES)
+            paths = card_paths + _render_ranking_charts()
             channel_kb = InlineKeyboardMarkup(inline_keyboard=[[
                 InlineKeyboardButton(text="💬 Обсуждение и анкета — в группе", url=GROUP_URL)
             ]])
+            general_topic = TOPICS["service_topics"].get("general")
             try:
                 await _publish_summary(bot, text, paths, CHAT_ID, stats_topic)
                 if channel_id:
                     await _publish_summary(bot, text, paths, channel_id, None, reply_markup=channel_kb)
+                if general_topic and card_paths:
+                    # дубль карточек в тему общения: там сводку читают чаще всего
+                    await _publish_cards(bot, card_paths, CHAT_ID, general_topic,
+                                         _cards_caption(stats_topic))
             finally:
                 for p in paths:
                     Path(p).unlink(missing_ok=True)
-            log.info("Ежедневная сводка опубликована%s", " (+канал)" if channel_id else "")
+            log.info("Ежедневная сводка опубликована%s%s",
+                     " (+канал)" if channel_id else "", " (+чат)" if general_topic else "")
         except Exception:
             log.exception("Ошибка публикации ежедневной сводки")
 
@@ -167,6 +174,27 @@ async def membership_refresh_loop(bot: Bot) -> None:
 def _render_ranking_charts() -> list[str]:
     """По типам виз: города × (по получившим vs с учётом ожидающих, KM)."""
     return stats.render_wait_by_city_charts(CITIES, VISA_TYPES)
+
+
+def _cards_caption(stats_topic: int) -> str:
+    stats_link = f"https://t.me/c/{str(CHAT_ID).removeprefix('-100')}/{stats_topic}"
+    return (
+        f"📊 <b>Очередь VFS на {datetime.now():%d.%m.%Y} — по округам</b>\n"
+        f"Подробности и графики — в теме <a href=\"{stats_link}\">«Статистика»</a>, "
+        f"личный прогноз по своей дате — /my в личке с ботом {stats.BOT_TAG}"
+    )
+
+
+async def _publish_cards(bot: Bot, card_paths: list[str], chat_id: int | str,
+                         thread_id: int | None, caption: str) -> None:
+    """Карточки округов одной медиагруппой с подписью на первой (без текста сводки)."""
+    media = [InputMediaPhoto(media=FSInputFile(p), caption=caption if i == 0 else None)
+             for i, p in enumerate(card_paths[:10])]
+    if len(media) == 1:
+        await bot.send_photo(chat_id=chat_id, message_thread_id=thread_id,
+                             photo=media[0].media, caption=caption)
+    else:
+        await bot.send_media_group(chat_id=chat_id, message_thread_id=thread_id, media=media)
 
 
 async def _publish_summary(bot: Bot, text: str, chart_paths: list[str],
