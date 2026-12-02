@@ -4,6 +4,9 @@
 «очередь дошла до», медиана ожидания письма, «записи в ВЦ до». По всему полю — диагональный
 водяной знак vfsstats.by, снизу — плашка с сайтом и ботом: сводку копируют в другие чаты без
 указания источника, картинку с водяным знаком так просто не перепечатать.
+Упоминания источника стоят и внутри контента (надзаголовок, подпись у каждого города, строка
+«Источник» под таблицей): картинки распознают ИИ в текст и постят как свой — пусть источник
+уезжает вместе с цифрами, а вырезать его приходится построчно.
 
 Водяной знак и шрифт (DejaVu Sans из комплекта matplotlib) — в src/watermark.py.
 """
@@ -16,6 +19,8 @@ from PIL import Image, ImageDraw, ImageFont
 
 from src import stats, watermark
 from src.watermark import SITE
+
+GROUP_TAG = "@vfspolandstats"  # публичный адрес группы (main.GROUP_URL)
 
 _font = watermark.font
 
@@ -99,11 +104,11 @@ def render_district_card(title: str, cities: list[str], visa_types: dict[str, st
     if not blocks:
         return None
     top = 300
-    height = top + sum(96 + ROW_H * len(rs) + 32 for _, rs in blocks) + 56 + FOOTER_H
+    height = top + sum(96 + ROW_H * len(rs) + 32 for _, rs in blocks) + 84 + FOOTER_H
     img = Image.new("RGB", (W, height), BG)
     d = ImageDraw.Draw(img)
 
-    d.text((PAD, 44), "ОЧЕРЕДЬ VFS · ВИЗА В ПОЛЬШУ", font=_font(22), fill=INK3)
+    d.text((PAD, 44), f"ОЧЕРЕДЬ VFS · ВИЗА В ПОЛЬШУ · {SITE.upper()}", font=_font(22), fill=INK3)
     d.text((PAD, 80), title, font=_font(60, bold=True), fill=INK)
     f = _font(28, bold=True)
     ds = today.strftime("%d.%m.%Y")
@@ -122,6 +127,8 @@ def render_district_card(title: str, cities: list[str], visa_types: dict[str, st
         d.rounded_rectangle((PAD - 16, y, W - PAD + 16, y + 96 + ROW_H * len(rs) + 8),
                             radius=18, fill=CARD, outline=LINE, width=2)
         d.text((PAD + 8, y + 22), _CITY_TITLE.get(city, city), font=_font(40, bold=True), fill=INK)
+        src, sf = f"по данным {SITE}", _font(20)
+        d.text((W - PAD - 8 - sf.getlength(src), y + 38), src, font=sf, fill=INK3)
         y += 84
         for visa, s in rs:
             d.line((PAD + 8, y, W - PAD - 8, y), fill=LINE, width=1)
@@ -137,6 +144,8 @@ def render_district_card(title: str, cities: list[str], visa_types: dict[str, st
            font=_font(19), fill=INK2)
     d.text((PAD, y + 30), "ожидание — медиана дней от постановки до письма · записи до — последние слоты в ВЦ",
            font=_font(19), fill=INK2)
+    d.text((PAD, y + 58), f"Источник: анкеты участников группы {GROUP_TAG} · полная статистика — {SITE}",
+           font=_font(19, bold=True), fill=INK2)
     img = watermark.stamp(img)
     _footer(ImageDraw.Draw(img), height - FOOTER_H, today)
     tmp = NamedTemporaryFile(suffix=".png", delete=False)
