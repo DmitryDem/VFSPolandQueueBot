@@ -19,7 +19,7 @@ import os
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 
-from aiogram import Bot, Router
+from aiogram import Bot, F, Router
 from aiogram.exceptions import TelegramForbiddenError
 from aiogram.filters import Command
 from aiogram.types import Message
@@ -29,6 +29,7 @@ from src.report_flow import VISA_TYPES
 
 log = logging.getLogger(__name__)
 router = Router()
+router.message.filter(F.chat.type == "private")  # команда работает только в личке, в группе молчим
 
 NOTIFY_HOUR = 19          # локальное время вечерней задачи
 EVE_WINDOW_DAYS = 3       # прогноз в ±N дней от раздачи — «в зоне раздачи»
