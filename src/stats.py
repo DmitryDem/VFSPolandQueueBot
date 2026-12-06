@@ -384,20 +384,16 @@ def build_text(s: Stats, visa_label: str, today: date | None = None) -> str:
 
 
     lines.append("")
-    if s.forecast_wait is not None:
-        eta = today + timedelta(days=s.forecast_wait)
-        lines.append(
-            f"🔮 Встали сегодня → письмо ≈ <b>{_fmt(eta)}</b> (~{s.forecast_wait} дн.)"
-        )
-    else:
-        lines.append("🔮 Для прогноза пока мало данных: нужны анкеты с письмами.")
+    # наивная медиана по получившим убрана (бэктест 2026-12-06: оптимистична на ~17 дн.)
     km = km_forecast_wait(s.city, s.visa_type, today)
     if km is not None:
         eta_km = today + timedelta(days=km)
         lines.append(
-            f"🔮 С учётом ещё ждущих (Каплан–Майер): письмо ≈ <b>{_fmt(eta_km)}</b> "
-            f"(~{km} дн.)"
+            f"🔮 Встали сегодня → письмо ≈ <b>{_fmt(eta_km)}</b> (~{km} дн., "
+            f"с учётом ещё ждущих — Каплан–Майер)"
         )
+    else:
+        lines.append("🔮 Для прогноза пока мало данных: нужны анкеты с письмами.")
     ff = front_forecast(s.city, s.visa_type, today, None, today)
     if ff.front is not None and ff.status != "nodata":
         fr = _fmt_front(ff.front, ff.speed)
@@ -443,7 +439,7 @@ def km_forecast_wait(city: str, visa_type: str, today: date | None = None) -> in
 
 FRONT_MIN_LETTERS = 8      # минимум писем (город×виза) для оценки скорости фронта
 FRONT_MIN_WEEKS = 3        # минимум недель с письмами в окне регрессии
-FRONT_REG_WEEKS = 8        # окно регрессии скорости, недель
+FRONT_REG_WEEKS = 4        # окно регрессии скорости, недель (бэктест 2026-12-06: 4 точнее 8 и 12)
 FRONT_MIN_SPEED_H = 0.25   # часов очереди в неделю; ниже — «фронт стоит»
 FRONT_MAX_DAYS = 180       # дальше этого дата даётся с оговоркой «ориентир», график не продлеваем
 FRONT_FAR_DAYS = 3 * 365   # дальше этого дату не называем: при ~минутах в неделю выходят 2166-е годы
@@ -696,6 +692,99 @@ def render_front_overview_chart(city: str, visa_type: str, visa_label: str,
                       f"n = {ff.n_letters} писем · срез {_fmt(today)}")
 
 
+# ---------- позиционный прогноз и согласованная оценка (/my) ----------
+# Бэктест 2026-12-06 (12 недельных срезов 31.08–16.11, 2658 пришедших писем): медиана трёх методов
+# (фронт за 4 нед., позиционный, Каплан–Майер) с привязкой к дню раздачи даёт ±14 дн. в 79% случаев
+# против 61–66% у любого метода поодиночке; медианные методы сами по себе оптимистичны на 10–17 дн.
+
+POS_RATE_WEEKS = 8   # темп писем для позиционного прогноза — за столько недель
+
+
+@dataclass
+class PositionForecast:
+    eta: date | None          # None — темпа нет (писем за POS_RATE_WEEKS не было)
+    ahead: int = 0            # ждущих по анкетам между фронтом и пользователем
+    per_week: float = 0.0     # писем в неделю (город×виза)
+    front: datetime | None = None
+    passed: bool = False
+
+
+def position_forecast(city: str, visa_type: str, queue_date: date, queue_time: str | None = None,
+                      today: date | None = None) -> PositionForecast:
+    """ETA по месту в очереди: сколько ждущих (по анкетам) стоит между фронтом и пользователем,
+    делим на темп писем за последние POS_RATE_WEEKS. Сомнительные анкеты не учитываются."""
+    today = today or date.today()
+    letters: list[tuple[datetime, date]] = []
+    pending: list[datetime] = []
+    for r in db.reports_for_survival_times():
+        if r["city"] != city or r["visa_type"] != visa_type or r["suspect"]:
+            continue
+        q = _try_d(r["queue_date"])
+        if not q:
+            continue
+        qdt = _queue_dt(q, r["queue_time"])
+        l = _try_d(r["letter_date"])
+        if l and l >= q:
+            letters.append((qdt, l))
+        elif not l:
+            pending.append(qdt)
+    if not letters:
+        return PositionForecast(None)
+    front = max(q for q, _ in letters)
+    user_dt = _queue_dt(queue_date, queue_time, default_h=12)
+    per_day = sum(1 for _, l in letters if l > today - timedelta(weeks=POS_RATE_WEEKS)) / (7 * POS_RATE_WEEKS)
+    if user_dt <= front:
+        return PositionForecast(today, 0, per_day * 7, front, passed=True)
+    ahead = sum(1 for q in pending if front < q <= user_dt)
+    if per_day <= 0:
+        return PositionForecast(None, ahead, 0.0, front)
+    return PositionForecast(today + timedelta(days=round(ahead / per_day)), ahead, per_day * 7, front)
+
+
+def next_wave_date(city: str, d: date) -> date | None:
+    """Ближайшая ожидаемая раздача приглашений не раньше d по расписанию округа (WAVE_GROUPS);
+    None — город вне расписания."""
+    for _label, group, _wd, interval, anchor in WAVE_GROUPS:
+        if city in group:
+            if d <= anchor:
+                return anchor
+            k = -(-(d - anchor).days // interval)  # ceil
+            return anchor + timedelta(days=k * interval)
+    return None
+
+
+@dataclass
+class Combined:
+    """Согласованный прогноз: медиана дат трёх методов, привязанная к ближайшей раздаче."""
+    main: date | None = None      # медиана методов (сырая дата)
+    snapped: date | None = None   # ближайшая раздача не раньше main (или main, если расписания нет)
+    lo: date | None = None
+    hi: date | None = None
+    passed: bool = False
+    front_eta: date | None = None
+    pos: PositionForecast | None = None
+    km_eta: date | None = None
+    ff: FrontForecast | None = None
+
+
+def combined_forecast(city: str, visa_type: str, queue_date: date, queue_time: str | None = None,
+                      today: date | None = None, ff: FrontForecast | None = None) -> Combined:
+    today = today or date.today()
+    ff = ff or front_forecast(city, visa_type, queue_date, queue_time, today)
+    pos = position_forecast(city, visa_type, queue_date, queue_time, today)
+    km = km_forecast_wait(city, visa_type, today)
+    km_eta = queue_date + timedelta(days=km) if km is not None else None
+    front_eta = ff.eta if ff.status == "ok" else (today if ff.status == "passed" else None)
+    c = Combined(passed=pos.passed or ff.status == "passed", front_eta=front_eta, pos=pos, km_eta=km_eta, ff=ff)
+    cands = sorted(max(x, today) for x in (front_eta, pos.eta, km_eta) if x)
+    if not cands:
+        return c
+    c.main = cands[len(cands) // 2]
+    c.lo, c.hi = cands[0], cands[-1]
+    c.snapped = next_wave_date(city, c.main) or c.main
+    return c
+
+
 def build_personal_forecast(
     s: Stats,
     visa_label: str,
@@ -705,50 +794,77 @@ def build_personal_forecast(
     ff: FrontForecast | None = None,
 ) -> str:
     today = today or date.today()
-    ahead = db.count_ahead(s.city, s.visa_type, queue_date.isoformat())
+    c = combined_forecast(s.city, s.visa_type, queue_date, queue_time, today, ff)
     when = _fmt(queue_date) + (f" в {queue_time}" if queue_time else "")
     lines = [
         f"🔮 <b>Персональный прогноз: {s.city} — {visa_label}</b>",
-        f"Постановка в очередь: <b>{when}</b> "
-        f"(в очереди уже {(today - queue_date).days} дн.)",
+        f"Постановка в очередь: <b>{when}</b> (в очереди уже {(today - queue_date).days} дн.)",
         "",
-        f"Перед вами по анкетам ждут письма: <b>~{ahead} чел.</b> "
-        "(только те, кто заполнил анкету — реальная очередь больше)",
     ]
-    if queue_time:
-        same_day = db.count_ahead_same_date(
-            s.city, s.visa_type, queue_date.isoformat(), queue_time
-        )
-        lines.append(
-            f"Из вставших {_fmt(queue_date)} раньше вас по времени: <b>{same_day} чел.</b> "
-            "— если очередь стоит на вашей дате, они получат письмо первыми"
-        )
-    if s.median_wait is not None:
-        eta = queue_date + timedelta(days=s.median_wait)
-        if eta <= today:
-            lines.append(f"Медианное ожидание по получившим ({s.median_wait} дн.) уже прошло.")
-        else:
-            lines.append(
-                f"Письмо ориентировочно: <b>{_fmt(eta)}</b> "
-                f"(осталось ~{(eta - today).days} дн. при медиане {s.median_wait} дн.)"
-            )
+    pos = c.pos
+    if pos and pos.front:
+        line = f"📨 Приглашения дошли до вставших <b>{_fmt_front(pos.front, c.ff.speed if c.ff else 0.0)}</b>."
+        if not c.passed:
+            line += (f" Перед вами по анкетам ждут ещё <b>~{pos.ahead} чел.</b>, "
+                     f"письма приходят по <b>~{pos.per_week:.0f} в неделю</b>.")
+        lines.append(line)
     else:
-        lines.append("Оценки срока пока нет — мало анкет с полученными письмами.")
-    km = km_forecast_wait(s.city, s.visa_type, today)
-    if km is not None:
-        eta_km = queue_date + timedelta(days=km)
-        if eta_km <= today:
-            lines.append(f"С учётом ещё ждущих (Каплан–Майер): медиана {km} дн. уже прошла.")
-        else:
-            lines.append(
-                f"С учётом ещё ждущих (Каплан–Майер): ориентировочно <b>{_fmt(eta_km)}</b> "
-                f"(~{(eta_km - today).days} дн., медиана {km} дн.) — обычно честнее наивной оценки"
-            )
-    if ff is None:
-        ff = front_forecast(s.city, s.visa_type, queue_date, queue_time, today)
-    lines.extend(front_forecast_lines(ff, today))
+        lines.append("📨 Писем по этому городу и типу визы в анкетах пока нет.")
+    if not queue_time:
+        lines.append("<i>Укажите в анкете время постановки — прогноз станет точнее.</i>")
     lines.append("")
-    lines.append("<i>Оценка по анкетам участников, не официальные данные VFS.</i>")
+
+    if c.passed:
+        nxt = next_wave_date(s.city, today)
+        tail = f", ожидаемую <b>{_fmt(nxt)}</b>" if nxt else ""
+        lines.append(f"✅ <b>Приглашения уже дошли до вашей даты постановки</b> — письмо должно прийти "
+                     f"в ближайшую раздачу{tail}.")
+    elif c.main is None:
+        lines.append("Оценки срока пока нет — мало анкет с полученными письмами по этому городу и типу визы.")
+    elif (c.main - today).days > FRONT_FAR_DAYS:
+        lines.append("📅 По всем методам до вашей очереди <b>более 3 лет</b> — фронт практически стоит, "
+                     "прогноз сейчас бессмыслен.")
+    else:
+        when_main = c.snapped
+        note = (f" — ближайшая ожидаемая раздача после расчётной даты {_fmt(c.main)}"
+                if when_main != c.main else "")
+        lines.append(f"📅 <b>Письмо ориентировочно: {_fmt(when_main)}</b> (~{(when_main - today).days} дн.){note}.")
+        if c.lo != c.hi:
+            hi = "более 3 лет" if (c.hi - today).days > FRONT_FAR_DAYS else _fmt(c.hi)
+            lines.append(f"<i>Согласованная оценка трёх методов; разброс между ними: {_fmt(c.lo)} — {hi}.</i>")
+    lines.append("")
+
+    ff = c.ff
+    if ff is None or ff.status == "nodata":
+        f_line = "мало данных для оценки скорости"
+    elif ff.status == "stalled":
+        f_line = f"фронт стоит уже ~{ff.stalled_weeks} нед., оценки нет"
+    elif ff.status == "passed":
+        f_line = "ваша очередь уже пройдена"
+    elif (ff.eta - today).days > FRONT_FAR_DAYS:
+        f_line = "более 3 лет — фронт практически стоит"
+    else:
+        f_line = _fmt(ff.eta)
+    lines.append(f"▸ по скорости движения фронта за {FRONT_REG_WEEKS} нед.: {f_line}")
+    if pos is None or pos.front is None:
+        p_line = "—"
+    elif pos.passed:
+        p_line = "ваша очередь уже пройдена"
+    elif pos.eta is None:
+        p_line = f"писем за последние {POS_RATE_WEEKS} нед. не было, оценки нет"
+    else:
+        p_line = _fmt(pos.eta)
+    lines.append(f"▸ по вашему месту в очереди и темпу писем: {p_line}")
+    if c.km_eta is None:
+        k_line = "мало данных"
+    elif c.km_eta <= today:
+        k_line = "медианный срок уже прошёл"
+    else:
+        k_line = _fmt(c.km_eta)
+    lines.append(f"▸ по срокам ожидания уже получивших (Каплан–Майер): {k_line}")
+    lines.append("")
+    lines.append("<i>Оценка по анкетам участников, не официальные данные VFS. На проверке по прошлым данным "
+                 "на горизонте до 3 мес. ошибка укладывается в ±14 дней в 8 случаях из 10.</i>")
     return "\n".join(lines)
 
 
