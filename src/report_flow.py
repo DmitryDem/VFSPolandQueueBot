@@ -1647,6 +1647,22 @@ def _invite_text_kb(data: dict, username: str | None, first_name: str, message_i
         lines.append(f"🔢 Номер очереди: PLB {data['queue_num']}…")
     if data.get("slots"):
         lines.append(f"📆 Доступные даты записи: {fmt_slots(data['slots'])}")
+    # дальнейший цикл анкеты — запись дополняется на месте при каждом обновлении анкеты
+    def _after(later: str | None, earlier: str | None) -> str:
+        try:
+            n = (datetime.strptime(later, "%Y-%m-%d") - datetime.strptime(earlier, "%Y-%m-%d")).days
+        except Exception:
+            return ""
+        return f" (через {n} дн.)" if n >= 0 else ""
+    if data.get("submit_date"):
+        lines.append(f"📄 Документы поданы {fmt(data['submit_date'])}{_after(data['submit_date'], data['letter_date'])}")
+    if data.get("passport_date"):
+        lines.append(f"🛂 Паспорт получен {fmt(data['passport_date'])}{_after(data['passport_date'], data.get('submit_date'))}")
+    if data.get("outcome") in OUTCOME_LABELS:
+        res = OUTCOME_LABELS[data["outcome"]]
+        if data["outcome"] == "APPROVED" and data.get("visa_days"):
+            res += f" на {fmt_duration(data['visa_days'])}"
+        lines.append(f"<b>{res}</b>")
     lines.append(f"👤 {user_label(username, first_name or 'без ника', bool(data.get('anon')), data.get('report_id'))}")
     kb = None
     if message_id:
