@@ -32,6 +32,7 @@ logging.getLogger("matplotlib").setLevel(logging.WARNING)  # не спамить
 log = logging.getLogger("main")
 
 DAILY_SUMMARY_HOUR = 9  # локальное время ежедневной сводки
+WAVE_REPORT_HOUR = 21   # отчёт о прошедшей раздаче (картинка по округу), если раздача была
 
 # Ссылка на группу — для кнопки под постами канала (канал ведёт в группу)
 GROUP_URL = "https://t.me/vfspolandstats"
@@ -114,6 +115,38 @@ async def daily_summary_loop(bot: Bot) -> None:
                      " (+канал)" if channel_id else "", " (+чат)" if general_topic else "")
         except Exception:
             log.exception("Ошибка публикации ежедневной сводки")
+
+
+async def wave_report_loop(bot: Bot) -> None:
+    """Вечером дня раздачи (по расписанию округа) — карточка «что принесла раздача» в тему
+    «Статистика», канал и чат. Если писем за день меньше cards.WAVE_MIN_LETTERS — молчим."""
+    stats_topic = TOPICS["service_topics"].get("stats")
+    general_topic = TOPICS["service_topics"].get("general")
+    channel_id = _channel_id()
+    while True:
+        now = datetime.now()
+        target = now.replace(hour=WAVE_REPORT_HOUR, minute=0, second=0, microsecond=0)
+        if target <= now:
+            target += timedelta(days=1)
+        await asyncio.sleep((target - now).total_seconds())
+        try:
+            items = await asyncio.to_thread(cards.render_wave_cards, CITIES, VISA_TYPES)
+            for path, title, n in items:
+                caption = (f"📬 <b>Раздача {datetime.now():%d.%m} — {title}</b>: по анкетам участников "
+                           f"за день {n} писем. Подробнее — /stats, прогноз по своей дате — /my {stats.BOT_TAG}")
+                try:
+                    photo = FSInputFile(path)
+                    if stats_topic:
+                        await bot.send_photo(CHAT_ID, photo, message_thread_id=stats_topic, caption=caption)
+                    if channel_id:
+                        await bot.send_photo(channel_id, photo, caption=caption)
+                    if general_topic:
+                        await bot.send_photo(CHAT_ID, photo, message_thread_id=general_topic, caption=caption)
+                finally:
+                    Path(path).unlink(missing_ok=True)
+            log.info("Отчёт о раздаче: округов %d", len(items))
+        except Exception:
+            log.exception("Ошибка отчёта о раздаче")
 
 
 async def release_early_marks(bot: Bot) -> None:
@@ -284,6 +317,7 @@ async def main() -> None:
     asyncio.create_task(daily_summary_loop(bot))
     asyncio.create_task(membership_refresh_loop(bot))
     asyncio.create_task(notify_loop(bot))
+    asyncio.create_task(wave_report_loop(bot))
     await dp.start_polling(bot)
 
 
