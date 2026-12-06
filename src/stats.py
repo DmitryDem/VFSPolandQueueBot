@@ -410,12 +410,12 @@ def build_text(s: Stats, visa_label: str, today: date | None = None) -> str:
             lines.append(f"🏁 По скорости очереди: приглашения уже дошли до <b>{fr}</b> — до сегодняшнего дня.")
         else:
             left = (ff.eta - today).days
-            if left > 365:
-                tail = "<b>более года</b>"
-            elif left > FRONT_MAX_DAYS:
-                tail = "<b>более полугода</b>"
+            if left > FRONT_FAR_DAYS:
+                tail = "<b>более 3 лет</b> — фронт практически стоит, прогноз этим методом бессмыслен"
             else:
                 tail = f"≈ <b>{_fmt(ff.eta)}</b> (~{left} дн.)"
+                if left > FRONT_MAX_DAYS:
+                    tail += " — ориентир при нынешней скорости, так далеко прогноз неточен"
             lines.append(
                 f"🏁 По скорости очереди: фронт <b>{fr}</b>, {_fmt_speed(ff.speed)} → "
                 f"вставшим сегодня письмо {tail}"
@@ -445,7 +445,8 @@ FRONT_MIN_LETTERS = 8      # минимум писем (город×виза) д
 FRONT_MIN_WEEKS = 3        # минимум недель с письмами в окне регрессии
 FRONT_REG_WEEKS = 8        # окно регрессии скорости, недель
 FRONT_MIN_SPEED_H = 0.25   # часов очереди в неделю; ниже — «фронт стоит»
-FRONT_MAX_DAYS = 180       # дальше этого прогноз не называем датой («более полугода»)
+FRONT_MAX_DAYS = 180       # дальше этого дата даётся с оговоркой «ориентир», график не продлеваем
+FRONT_FAR_DAYS = 3 * 365   # дальше этого дату не называем: при ~минутах в неделю выходят 2166-е годы
 
 
 @dataclass
@@ -565,10 +566,12 @@ def front_forecast_lines(ff: FrontForecast, today: date) -> list[str]:
     left = (ff.eta - today).days
     base = (f"{head} приглашения дошли до вставших <b>{fr}</b>, очередь продвигается "
             f"на {_fmt_speed(ff.speed)} → ")
-    if left > 365:
-        return [base + f"до вашей очереди при такой скорости <b>более года</b>.{hint}"]
+    if left > FRONT_FAR_DAYS:
+        return [base + f"до вашей очереди при такой скорости <b>более 3 лет</b> — фронт практически стоит, "
+                f"прогноз этим методом бессмыслен.{hint}"]
     if left > FRONT_MAX_DAYS:
-        return [base + f"до вашей очереди при такой скорости <b>более полугода</b>.{hint}"]
+        return [base + f"до вашей очереди при такой скорости ≈ <b>{_fmt(ff.eta)}</b> (~{left} дн.) — "
+                f"это ориентир: так далеко прогноз неточен, скорость очереди меняется.{hint}"]
     return [base + f"до вашей очереди ≈ <b>{_fmt(ff.eta)}</b> (~{left} дн.).{hint}"]
 
 
@@ -616,6 +619,9 @@ def render_front_speed_chart(city: str, visa_label: str, ff: FrontForecast, queu
         ax.scatter([ff.eta], [user_dt], s=70, color=GREEN, zorder=7, edgecolor=SURFACE, linewidth=1.2)
         ax.annotate(f"≈ {ff.eta:%d.%m}", (ff.eta, user_dt), xytext=(6, 8), textcoords="offset points",
                     color=GREEN, fontsize=9, fontweight="bold")
+    elif ff.status == "ok" and ff.eta and (ff.eta - today).days <= FRONT_FAR_DAYS:
+        ax.text(x1, user_dt, f"≈ {ff.eta:%d.%m.%Y} → ", color=GREEN, fontsize=9, fontweight="bold",
+                va="bottom", ha="right")
     elif ff.status == "passed":
         ax.text(today, user_dt, "ваша очередь уже пройдена ", color=GREEN, fontsize=9,
                 fontweight="bold", va="top", ha="right")
