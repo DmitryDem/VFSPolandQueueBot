@@ -44,6 +44,17 @@ CREATE TABLE IF NOT EXISTS membership (
     in_group INTEGER NOT NULL,        -- 1 = в группе, 0 = ушёл/не участник
     checked_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS notify_subs (
+    user_id INTEGER PRIMARY KEY,      -- подписка на напоминания /notify (src/notify.py)
+    created_at TEXT NOT NULL,
+    report_id INTEGER,                -- анкета, по которой идут счётчики (сменилась — счётчики заново)
+    advance_sent INTEGER NOT NULL DEFAULT 0,
+    eve_sent INTEGER NOT NULL DEFAULT 0,
+    eve_empty INTEGER NOT NULL DEFAULT 0,   -- «накануне» без отмеченного письма после раздачи
+    passed_sent INTEGER NOT NULL DEFAULT 0,
+    last_wave TEXT,                   -- дата раздачи, на которую слали «накануне»
+    last_sent TEXT
+);
 """
 
 _MIGRATIONS = [
@@ -385,6 +396,35 @@ def reports_for_survival_times() -> list[sqlite3.Row]:
             "SELECT user_id, city, visa_type, queue_date, queue_time, letter_date, "
             "COALESCE(suspect,0) AS suspect FROM reports"
         ).fetchall()
+
+
+# ---------- подписки на напоминания ----------
+
+def notify_get(user_id: int) -> sqlite3.Row | None:
+    with _connect() as conn:
+        return conn.execute("SELECT * FROM notify_subs WHERE user_id = ?", (user_id,)).fetchone()
+
+
+def notify_all() -> list[sqlite3.Row]:
+    with _connect() as conn:
+        return conn.execute("SELECT * FROM notify_subs ORDER BY created_at").fetchall()
+
+
+def notify_set(user_id: int, **fields) -> None:
+    """Создаёт подписку (если нет) и обновляет переданные поля."""
+    cols = ("report_id", "advance_sent", "eve_sent", "eve_empty", "passed_sent", "last_wave", "last_sent")
+    with _connect() as conn:
+        conn.execute("INSERT OR IGNORE INTO notify_subs (user_id, created_at) VALUES (?, ?)",
+                     (user_id, fields.pop("created_at", None) or _now()))
+        upd = {k: v for k, v in fields.items() if k in cols}
+        if upd:
+            conn.execute("UPDATE notify_subs SET " + ", ".join(f"{k} = ?" for k in upd) + " WHERE user_id = ?",
+                         (*upd.values(), user_id))
+
+
+def notify_delete(user_id: int) -> None:
+    with _connect() as conn:
+        conn.execute("DELETE FROM notify_subs WHERE user_id = ?", (user_id,))
 
 
 def waiting_user_ids() -> list[int]:

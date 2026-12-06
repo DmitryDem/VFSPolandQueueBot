@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import json
 import time
+from bisect import bisect_right
 from collections import Counter
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
@@ -475,14 +476,14 @@ def _queue_dt(qd: date, qt: str | None, default_h: int = 0) -> datetime:
 
 
 def front_forecast(city: str, visa_type: str, queue_date: date, queue_time: str | None = None,
-                   today: date | None = None) -> FrontForecast:
+                   today: date | None = None, rows=None) -> FrontForecast:
     """Фронт = макс. момент постановки (дата+время) среди получивших письмо (город×виза).
     Скорость — наклон недельного фронта (макс. постановка среди писем недели) за последние
     FRONT_REG_WEEKS. ETA для вставшего Q: today + (Q − фронт)/скорость. Сомнительные не учитываются."""
     today = today or date.today()
     now0 = datetime.combine(today, datetime.min.time())
     got: list[tuple[datetime, date]] = []
-    for r in db.reports_for_survival_times():
+    for r in rows if rows is not None else db.reports_for_survival_times():
         if r["city"] != city or r["visa_type"] != visa_type or r["suspect"] or not r["letter_date"]:
             continue
         q, l = _try_d(r["queue_date"]), _try_d(r["letter_date"])
@@ -701,22 +702,20 @@ POS_RATE_WEEKS = 8   # темп писем для позиционного пр�
 
 
 @dataclass
-class PositionForecast:
-    eta: date | None          # None — темпа нет (писем за POS_RATE_WEEKS не было)
-    ahead: int = 0            # ждущих по анкетам между фронтом и пользователем
-    per_week: float = 0.0     # писем в неделю (город×виза)
-    front: datetime | None = None
-    passed: bool = False
+class PairIndex:
+    """Данные пары город×виза, подготовленные один раз: позиция любого пользователя считается
+    бинарным поиском (вечерняя задача напоминаний обходит так всех подписчиков за доли секунды)."""
+    letters: list[tuple[datetime, date]]   # (постановка, дата письма), без сомнительных
+    pending: list[datetime]                # постановки ждущих, отсортированы
+    front: datetime | None
+    per_day: float                         # писем в день за POS_RATE_WEEKS
 
 
-def position_forecast(city: str, visa_type: str, queue_date: date, queue_time: str | None = None,
-                      today: date | None = None) -> PositionForecast:
-    """ETA по месту в очереди: сколько ждущих (по анкетам) стоит между фронтом и пользователем,
-    делим на темп писем за последние POS_RATE_WEEKS. Сомнительные анкеты не учитываются."""
+def build_pair_index(city: str, visa_type: str, today: date | None = None, rows=None) -> PairIndex:
     today = today or date.today()
     letters: list[tuple[datetime, date]] = []
     pending: list[datetime] = []
-    for r in db.reports_for_survival_times():
+    for r in rows if rows is not None else db.reports_for_survival_times():
         if r["city"] != city or r["visa_type"] != visa_type or r["suspect"]:
             continue
         q = _try_d(r["queue_date"])
@@ -728,17 +727,56 @@ def position_forecast(city: str, visa_type: str, queue_date: date, queue_time: s
             letters.append((qdt, l))
         elif not l:
             pending.append(qdt)
-    if not letters:
-        return PositionForecast(None)
-    front = max(q for q, _ in letters)
-    user_dt = _queue_dt(queue_date, queue_time, default_h=12)
+    pending.sort()
+    front = max((q for q, _ in letters), default=None)
     per_day = sum(1 for _, l in letters if l > today - timedelta(weeks=POS_RATE_WEEKS)) / (7 * POS_RATE_WEEKS)
-    if user_dt <= front:
-        return PositionForecast(today, 0, per_day * 7, front, passed=True)
-    ahead = sum(1 for q in pending if front < q <= user_dt)
-    if per_day <= 0:
-        return PositionForecast(None, ahead, 0.0, front)
-    return PositionForecast(today + timedelta(days=round(ahead / per_day)), ahead, per_day * 7, front)
+    return PairIndex(letters, pending, front, per_day)
+
+
+def wave_step(city: str, idx: PairIndex, today: date | None = None, waves: int = 6) -> float | None:
+    """Типичное продвижение фронта за одну раздачу (дней очереди): медиана последних 4 ненулевых
+    шагов между раздачами по расписанию округа. None — расписания нет или фронт не двигался."""
+    today = today or date.today()
+    for _label, group, _wd, interval, anchor in WAVE_GROUPS:
+        if city in group:
+            break
+    else:
+        return None
+    k = (today - anchor).days // interval
+    dates = [anchor + timedelta(days=interval * i) for i in range(k - waves + 1, k + 1) if i >= 0]
+    fronts = []
+    for w in dates:
+        f = max((q for q, l in idx.letters if l <= w), default=None)
+        if f:
+            fronts.append(f)
+    steps = [(b - a).total_seconds() / 86400 for a, b in zip(fronts, fronts[1:]) if b > a][-4:]
+    return median(steps) if steps else None
+
+
+@dataclass
+class PositionForecast:
+    eta: date | None          # None — темпа нет (писем за POS_RATE_WEEKS не было)
+    ahead: int = 0            # ждущих по анкетам между фронтом и пользователем
+    per_week: float = 0.0     # писем в неделю (город×виза)
+    front: datetime | None = None
+    passed: bool = False
+
+
+def position_forecast(city: str, visa_type: str, queue_date: date, queue_time: str | None = None,
+                      today: date | None = None, index: PairIndex | None = None) -> PositionForecast:
+    """ETA по месту в очереди: сколько ждущих (по анкетам) стоит между фронтом и пользователем,
+    делим на темп писем за последние POS_RATE_WEEKS. Сомнительные анкеты не учитываются."""
+    today = today or date.today()
+    idx = index or build_pair_index(city, visa_type, today)
+    if idx.front is None:
+        return PositionForecast(None)
+    user_dt = _queue_dt(queue_date, queue_time, default_h=12)
+    if user_dt <= idx.front:
+        return PositionForecast(today, 0, idx.per_day * 7, idx.front, passed=True)
+    ahead = bisect_right(idx.pending, user_dt) - bisect_right(idx.pending, idx.front)
+    if idx.per_day <= 0:
+        return PositionForecast(None, ahead, 0.0, idx.front)
+    return PositionForecast(today + timedelta(days=round(ahead / idx.per_day)), ahead, idx.per_day * 7, idx.front)
 
 
 def next_wave_date(city: str, d: date) -> date | None:
@@ -768,11 +806,13 @@ class Combined:
 
 
 def combined_forecast(city: str, visa_type: str, queue_date: date, queue_time: str | None = None,
-                      today: date | None = None, ff: FrontForecast | None = None) -> Combined:
+                      today: date | None = None, ff: FrontForecast | None = None,
+                      index: PairIndex | None = None, km: int | None = -1) -> Combined:
     today = today or date.today()
     ff = ff or front_forecast(city, visa_type, queue_date, queue_time, today)
-    pos = position_forecast(city, visa_type, queue_date, queue_time, today)
-    km = km_forecast_wait(city, visa_type, today)
+    pos = position_forecast(city, visa_type, queue_date, queue_time, today, index)
+    if km == -1:
+        km = km_forecast_wait(city, visa_type, today)
     km_eta = queue_date + timedelta(days=km) if km is not None else None
     front_eta = ff.eta if ff.status == "ok" else (today if ff.status == "passed" else None)
     c = Combined(passed=pos.passed or ff.status == "passed", front_eta=front_eta, pos=pos, km_eta=km_eta, ff=ff)
@@ -865,6 +905,8 @@ def build_personal_forecast(
     lines.append("")
     lines.append("<i>Оценка по анкетам участников, не официальные данные VFS. На проверке по прошлым данным "
                  "на горизонте до 3 мес. ошибка укладывается в ±14 дней в 8 случаях из 10.</i>")
+    if not c.passed:
+        lines.append("🔔 Напомнить, когда очередь подойдёт, — /notify (бета, для подписчиков канала)")
     return "\n".join(lines)
 
 

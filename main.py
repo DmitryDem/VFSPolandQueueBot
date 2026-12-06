@@ -21,6 +21,8 @@ from src.admin_flow import router as admin_router
 from src.browse_flow import router as browse_router
 from src.captcha import router as captcha_router
 from src.docs_flow import router as docs_router
+from src.notify import notify_loop
+from src.notify import router as notify_router
 from src.report_flow import CHAT_ID, CITIES, TOPICS, VISA_TYPES, router
 from src.stats_flow import router as stats_router
 from src.topic_logger import router as topic_router
@@ -251,6 +253,7 @@ async def main() -> None:
     dp.include_router(docs_router)
     dp.include_router(browse_router)
     dp.include_router(stats_router)
+    dp.include_router(notify_router)
     dp.include_router(router)
     dp.include_router(topic_router)
     commands = [
@@ -260,6 +263,7 @@ async def main() -> None:
         BotCommand(command="stats", description="Статистика и прогноз очереди"),
         BotCommand(command="my", description="Персональный прогноз по вашей дате"),
         BotCommand(command="near", description="Люди рядом в очереди"),
+        BotCommand(command="notify", description="Напомнить, когда очередь подойдёт (бета)"),
         BotCommand(command="wait", description="Сроки ожидания приглашения (графики)"),
         BotCommand(command="terms", description="На какой срок выдают визы"),
         BotCommand(command="docs", description="Документы, сборы, порядок подачи"),
@@ -279,6 +283,7 @@ async def main() -> None:
     await bot.delete_webhook(drop_pending_updates=False)
     asyncio.create_task(daily_summary_loop(bot))
     asyncio.create_task(membership_refresh_loop(bot))
+    asyncio.create_task(notify_loop(bot))
     await dp.start_polling(bot)
 
 
