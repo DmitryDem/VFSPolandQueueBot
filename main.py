@@ -272,7 +272,7 @@ async def main() -> None:
     await bot.set_my_commands(commands, scope=BotCommandScopeAllPrivateChats())
     from src.report_flow import admin_ids
     admin_cmds = commands + [
-        BotCommand(command="stale", description="Админ: анкеты позади фронта (вышли; online [мес] — в чате)"),
+        BotCommand(command="stale", description="Админ: анкеты позади фронта (online [2 | 2д] [C|D_WORK] [город])"),
         BotCommand(command="who", description="Админ: анкета по номеру или нику — автор, пометка «сомнительная»"),
     ]
     for aid in admin_ids():  # админские команды видны только в личках администраторов

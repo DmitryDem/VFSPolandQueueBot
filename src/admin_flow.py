@@ -6,6 +6,8 @@
 запись в ленте приглашений снимается, строка удаляется из БД, кеш статистики сбрасывается.
 """
 import asyncio
+import re
+from dataclasses import dataclass
 import logging
 from datetime import date, datetime
 
@@ -15,7 +17,7 @@ from aiogram.filters import Command, CommandObject, CommandObject
 from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
 
 from src import db, stats
-from src.report_flow import (CHAT_ID, VISA_TYPES, _retire_invite, _update_invite, admin_ids, build_post_text_from_row,
+from src.report_flow import (CHAT_ID, CITIES, VISA_TYPES, _retire_invite, _update_invite, admin_ids, build_post_text_from_row,
                              fmt, post_kb, post_link, row_author, row_to_data, user_label)
 
 log = logging.getLogger("admin")
@@ -35,20 +37,59 @@ def _d(iso: str) -> date:
 
 ONLINE_WORDS = ("online", "онлайн", "chat", "чат", "в", "вчате", "here")
 MONTH_DAYS = 30
+_DAY_SUFFIX = ("д", "дн", "дней", "дня", "день", "d", "day", "days")
+_MONTH_SUFFIX = ("м", "мес", "месяц", "месяца", "месяцев", "m", "mo", "month", "months")
+# короткие имена типов виз для фильтра: /stale online 2д C
+_VISA_ALIASES = {"c": ["C_OTHER"], "d": [k for k in VISA_TYPES if k.startswith("D_")],
+                 "work": ["D_WORK"], "driver": ["D_DRIVER"], "other": ["D_OTHER"],
+                 "student": ["D_STUDENT"], "karta": ["D_KARTA"], "кп": ["D_KARTA"]}
 
 
-def _parse_stale_args(args: str | None) -> tuple[bool, int]:
-    """(online, months): `/stale` → (False, 0); `/stale online` → (True, 1); `/stale online 2` → (True, 2);
-    `/stale 2` → (False, 2) — вышедшие, отставшие ≥ 2 мес."""
-    online, months = False, 0
-    for tok in (args or "").lower().replace(",", " ").split():
-        if tok in ONLINE_WORDS:
-            online = True
-        elif tok.isdigit():
-            months = int(tok)
-    if online and months == 0:
-        months = 1
-    return online, months
+@dataclass
+class StaleArgs:
+    online: bool = False
+    lag_days: int = 0          # минимальное отставание от фронта, дней очереди
+    lag_text: str = ""         # « на ≥ 2 дн.» / « на ≥ 1 мес.»
+    visas: list[str] | None = None
+    city: str | None = None
+
+
+def _parse_stale_args(args: str | None) -> StaleArgs:
+    """`/stale` — вышедшие; `/stale online` — в чате, отстали ≥ 1 мес.; число — месяцы (`2`, `2м`),
+    с суффиксом «д»/«d» — дни (`2д`, `2 дн`); тип визы (`C`, `D`, `D_WORK`, `work`…) и город — фильтры.
+    Пример: `/stale online 2д C Минск` — в чате, отстали ≥ 2 дней, Шенген C, Минск."""
+    a = StaleArgs()
+    toks = (args or "").replace(",", " ").split()
+    num: int | None = None
+    unit = "m"
+    i = 0
+    while i < len(toks):
+        tok, low = toks[i], toks[i].lower()
+        m = re.fullmatch(r"(\d+)\s*([a-zа-я]*)", low)
+        if low in ONLINE_WORDS:
+            a.online = True
+        elif m:
+            num = int(m.group(1))
+            suf = m.group(2)
+            if not suf and i + 1 < len(toks) and toks[i + 1].lower() in _DAY_SUFFIX + _MONTH_SUFFIX:
+                suf = toks[i + 1].lower()
+                i += 1
+            unit = "d" if suf in _DAY_SUFFIX else "m"
+        elif low in _VISA_ALIASES:
+            a.visas = _VISA_ALIASES[low]
+        elif tok.upper() in VISA_TYPES:
+            a.visas = [tok.upper()]
+        else:
+            city = next((c for c in CITIES if c.lower() == low or c.lower().replace("ё", "е") == low.replace("ё", "е")), None)
+            if city:
+                a.city = city
+        i += 1
+    if num is None and a.online:
+        num = 1
+    if num:
+        a.lag_days = num if unit == "d" else num * MONTH_DAYS
+        a.lag_text = f" на ≥ {num} {'дн.' if unit == 'd' else 'мес.'}"
+    return a
 
 
 def _card(r, today: date, in_chat: bool = False) -> tuple[str, InlineKeyboardMarkup]:
@@ -77,13 +118,19 @@ async def cmd_stale(message: Message, command: CommandObject) -> None:
     /stale N — вышедшие, отставшие на ≥ N месяцев."""
     if not _is_admin(message.from_user.id):
         return
-    online, months = _parse_stale_args(command.args)
-    min_lag = months * MONTH_DAYS
+    a = _parse_stale_args(command.args)
+    online = a.online
     rows = db.pending_behind_front()
-    if min_lag:
-        rows = [r for r in rows if (_d(r["front"]) - _d(r["queue_date"])).days >= min_lag]
+    if a.lag_days:
+        rows = [r for r in rows if (_d(r["front"]) - _d(r["queue_date"])).days >= a.lag_days]
+    if a.visas:
+        rows = [r for r in rows if r["visa_type"] in a.visas]
+    if a.city:
+        rows = [r for r in rows if r["city"] == a.city]
     who = "автор в чате" if online else "автор вышел из чата"
-    lag_txt = f" на ≥ {months} мес." if months else ""
+    lag_txt = a.lag_text
+    if a.visas or a.city:
+        lag_txt += " (" + ", ".join(filter(None, [a.city, "/".join(VISA_TYPES.get(v, v) for v in a.visas) if a.visas else None])) + ")"
     if not rows:
         await message.answer(f"Позади фронта{lag_txt} без письма никого нет.")
         return
