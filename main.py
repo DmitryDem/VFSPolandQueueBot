@@ -2,7 +2,7 @@
 import asyncio
 import logging
 import os
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from pathlib import Path
 
 from aiogram import Bot, Dispatcher
@@ -117,9 +117,46 @@ async def daily_summary_loop(bot: Bot) -> None:
             log.exception("Ошибка публикации ежедневной сводки")
 
 
+def _wave_caption(wave: date, title: str, n: int, updated: bool) -> str:
+    tail = " (уточнено на следующий день)" if updated else ""
+    return (f"📬 <b>Раздача {wave:%d.%m} — {title}</b>: по анкетам участников за день {n} писем{tail}. "
+            f"Подробнее — /stats, прогноз по своей дате — /my {stats.BOT_TAG}")
+
+
+async def _refresh_wave_posts(bot: Bot, wave: date) -> int:
+    """Перерисовывает вчерашние карточки раздачи по дополненным анкетам и заменяет посты на месте."""
+    posts = db.wave_posts(wave.isoformat())
+    if not posts:
+        return 0
+    items = await asyncio.to_thread(cards.render_wave_cards, CITIES, VISA_TYPES, wave)
+    by_title = {title: (path, n) for path, title, n in items}
+    done = 0
+    try:
+        for p in posts:
+            hit = by_title.get(p["district"])
+            if not hit:
+                continue
+            path, n = hit
+            media = InputMediaPhoto(media=FSInputFile(path), caption=_wave_caption(wave, p["district"], n, True))
+            chat_id = int(p["chat_id"]) if p["chat_id"].lstrip("-").isdigit() else p["chat_id"]
+            try:
+                await bot.edit_message_media(chat_id=chat_id, message_id=p["message_id"], media=media)
+                done += 1
+            except TelegramBadRequest as e:
+                if "not modified" not in str(e):
+                    log.warning("правка поста раздачи %s/%s: %s", chat_id, p["message_id"], e)
+            await asyncio.sleep(0.3)
+    finally:
+        for path, _, _ in items:
+            Path(path).unlink(missing_ok=True)
+        db.wave_posts_delete(wave.isoformat())
+    return done
+
+
 async def wave_report_loop(bot: Bot) -> None:
     """Вечером дня раздачи (по расписанию округа) — карточка «что принесла раздача» в тему
-    «Статистика», канал и чат. Если писем за день меньше cards.WAVE_MIN_LETTERS — молчим."""
+    «Статистика», канал и чат. Если писем за день меньше cards.WAVE_MIN_LETTERS — молчим.
+    На следующий день в то же время вчерашние карточки перерисовываются по дополненным анкетам."""
     stats_topic = TOPICS["service_topics"].get("stats")
     general_topic = TOPICS["service_topics"].get("general")
     channel_id = _channel_id()
@@ -129,19 +166,28 @@ async def wave_report_loop(bot: Bot) -> None:
         if target <= now:
             target += timedelta(days=1)
         await asyncio.sleep((target - now).total_seconds())
+        today = date.today()
+        try:
+            refreshed = await _refresh_wave_posts(bot, today - timedelta(days=1))
+            if refreshed:
+                log.info("Отчёт о раздаче за вчера уточнён: постов %d", refreshed)
+        except Exception:
+            log.exception("Ошибка уточнения отчёта о раздаче")
         try:
             items = await asyncio.to_thread(cards.render_wave_cards, CITIES, VISA_TYPES)
             for path, title, n in items:
-                caption = (f"📬 <b>Раздача {datetime.now():%d.%m} — {title}</b>: по анкетам участников "
-                           f"за день {n} писем. Подробнее — /stats, прогноз по своей дате — /my {stats.BOT_TAG}")
+                caption = _wave_caption(today, title, n, False)
+                targets = []
+                if stats_topic:
+                    targets.append((CHAT_ID, stats_topic))
+                if channel_id:
+                    targets.append((channel_id, None))
+                if general_topic:
+                    targets.append((CHAT_ID, general_topic))
                 try:
-                    photo = FSInputFile(path)
-                    if stats_topic:
-                        await bot.send_photo(CHAT_ID, photo, message_thread_id=stats_topic, caption=caption)
-                    if channel_id:
-                        await bot.send_photo(channel_id, photo, caption=caption)
-                    if general_topic:
-                        await bot.send_photo(CHAT_ID, photo, message_thread_id=general_topic, caption=caption)
+                    for chat_id, thread in targets:
+                        msg = await bot.send_photo(chat_id, FSInputFile(path), message_thread_id=thread, caption=caption)
+                        db.wave_post_add(today.isoformat(), title, chat_id, msg.message_id)
                 finally:
                     Path(path).unlink(missing_ok=True)
             log.info("Отчёт о раздаче: округов %d", len(items))

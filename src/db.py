@@ -44,6 +44,14 @@ CREATE TABLE IF NOT EXISTS membership (
     in_group INTEGER NOT NULL,        -- 1 = в группе, 0 = ушёл/не участник
     checked_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS wave_posts (
+    wave TEXT NOT NULL,               -- дата раздачи (ISO); посты правятся на следующий день в 21:00
+    district TEXT NOT NULL,
+    chat_id TEXT NOT NULL,
+    message_id INTEGER NOT NULL,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (wave, district, chat_id)
+);
 CREATE TABLE IF NOT EXISTS notify_subs (
     user_id INTEGER PRIMARY KEY,      -- подписка на напоминания /notify (src/notify.py)
     created_at TEXT NOT NULL,
@@ -396,6 +404,24 @@ def reports_for_survival_times() -> list[sqlite3.Row]:
             "SELECT user_id, city, visa_type, queue_date, queue_time, letter_date, "
             "COALESCE(suspect,0) AS suspect FROM reports"
         ).fetchall()
+
+
+# ---------- посты отчёта о раздаче (для правки на следующий день) ----------
+
+def wave_post_add(wave: str, district: str, chat_id: int | str, message_id: int) -> None:
+    with _connect() as conn:
+        conn.execute("INSERT OR REPLACE INTO wave_posts (wave, district, chat_id, message_id, created_at) "
+                     "VALUES (?, ?, ?, ?, ?)", (wave, district, str(chat_id), message_id, _now()))
+
+
+def wave_posts(wave: str) -> list[sqlite3.Row]:
+    with _connect() as conn:
+        return conn.execute("SELECT * FROM wave_posts WHERE wave = ?", (wave,)).fetchall()
+
+
+def wave_posts_delete(wave: str) -> None:
+    with _connect() as conn:
+        conn.execute("DELETE FROM wave_posts WHERE wave = ?", (wave,))
 
 
 # ---------- подписки на напоминания ----------
