@@ -1,6 +1,6 @@
 """Напоминания о приближении очереди (бета): команда /notify и вечерняя задача.
 
-Отдельная функция, не часть анкеты. Подписаться могут только участники канала (CHANNEL_ID)
+Отдельная функция, не часть анкеты. Подписаться могут только участники группы (CHAT_ID)
 с анкетой без отмеченного письма. Кому слать — решается по истории раздач (симуляция 2026-12-06:
 точность среди тех, кто отмечает письма, 55–90% по округам, полнота 65–74%), поэтому:
   • «заблаговременное» — один раз, когда согласованный прогноз впервые попадает в две ближайшие раздачи;
@@ -8,14 +8,13 @@
     разрыв до фронта меньше типичного шага фронта за одну раздачу; не больше EVE_MAX_EMPTY пустых;
   • «фронт прошёл вашу дату» — один раз вечером дня раздачи, если письмо так и не отмечено.
 Расчёт идёт в отдельном потоке по заранее построенным индексам пар город×виза (stats.PairIndex),
-чтобы не блокировать бота; перед отправкой членство в канале перепроверяется.
+чтобы не блокировать бота; перед отправкой членство в группе перепроверяется.
 """
 from __future__ import annotations
 
 import asyncio
 import html
 import logging
-import os
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 
@@ -25,7 +24,7 @@ from aiogram.filters import Command
 from aiogram.types import Message
 
 from src import db, stats
-from src.report_flow import VISA_TYPES
+from src.report_flow import CHAT_ID, VISA_TYPES
 
 log = logging.getLogger(__name__)
 router = Router()
@@ -34,38 +33,22 @@ router.message.filter(F.chat.type == "private")  # команда работае
 NOTIFY_HOUR = 19          # локальное время вечерней задачи
 EVE_WINDOW_DAYS = 3       # прогноз в ±N дней от раздачи — «в зоне раздачи»
 EVE_MAX_EMPTY = 2         # после стольких пустых «накануне» больше не шлём
-MEMBER_STATUSES = ("member", "administrator", "creator")
+GROUP_URL = "https://t.me/vfspolandstats"
 
 _WD_ACC = ["в понедельник", "во вторник", "в среду", "в четверг", "в пятницу", "в субботу", "в воскресенье"]
 _WD_SHORT = ["пн", "вт", "ср", "чт", "пт", "сб", "вс"]
 
 
-def channel_id() -> int | str | None:
-    v = os.environ.get("CHANNEL_ID")
-    if not v:
-        return None
-    return int(v) if v.lstrip("-").isdigit() else v
-
-
-def channel_link() -> str:
-    ch = channel_id()
-    if isinstance(ch, str) and ch.startswith("@"):
-        return f"https://t.me/{ch[1:]}"
-    return os.environ.get("CHANNEL_URL", "")
-
-
-async def in_channel(bot: Bot, user_id: int) -> bool:
-    ch = channel_id()
-    if ch is None:
-        return False
+async def in_group(bot: Bot, user_id: int) -> bool:
+    """Участник группы: та же логика, что в ежедневной проверке членства (main.membership_refresh_loop)."""
     try:
-        m = await bot.get_chat_member(ch, user_id)
-    except Exception as e:  # приватный канал без прав у бота и т.п.
-        log.warning("get_chat_member(%s) user=%s: %s", ch, user_id, e)
+        m = await bot.get_chat_member(CHAT_ID, user_id)
+    except Exception as e:
+        log.warning("get_chat_member(group) user=%s: %s", user_id, e)
         return False
-    if m.status in MEMBER_STATUSES:
-        return True
-    return m.status == "restricted" and getattr(m, "is_member", False) is True
+    if m.status in ("left", "kicked"):
+        return False
+    return not (m.status == "restricted" and getattr(m, "is_member", True) is False)
 
 
 def pending_reports(user_id: int) -> list:
@@ -85,21 +68,16 @@ async def cmd_notify(message: Message, bot: Bot) -> None:
         db.notify_delete(uid)
         await message.answer("🔕 Напоминания выключены. Включить снова — /notify.")
         return
-    if channel_id() is None:
-        await message.answer("Напоминания пока не настроены.")
-        return
     if not pending_reports(uid):
         await message.answer(
             "Напоминания работают по вашей анкете, пока письмо не отмечено.\n"
             "Сначала заполните анкету — /report, затем снова отправьте /notify."
         )
         return
-    if not await in_channel(bot, uid):
-        link = channel_link()
-        where = f'<a href="{link}">канала</a>' if link else "канала"
+    if not await in_group(bot, uid):
         await message.answer(
-            f"🔔 Напоминания доступны подписчикам нашего {where} — там выходит ежедневная сводка.\n"
-            "Подпишитесь на канал и отправьте /notify ещё раз.",
+            f'🔔 Напоминания доступны участникам нашей <a href="{GROUP_URL}">группы</a>.\n'
+            "Вступите в группу и снова выберите «Напомнить, когда очередь подойдёт» в меню бота.",
             disable_web_page_preview=True,
         )
         return
@@ -240,12 +218,12 @@ async def run_once(bot: Bot, today: date | None = None) -> None:
         db.notify_set(uid, **upd)
     sent = dropped = 0
     for item in plan:
-        if not await in_channel(bot, item.user_id):
+        if not await in_group(bot, item.user_id):
             db.notify_delete(item.user_id)
             dropped += 1
             try:
-                await bot.send_message(item.user_id, "🔕 Напоминания отключены: вы вышли из канала. "
-                                                     "Подпишитесь снова и отправьте /notify.")
+                await bot.send_message(item.user_id, "🔕 Напоминания отключены: вы вышли из группы. "
+                                                     "Вернитесь в группу и включите их снова в меню бота.")
             except Exception:
                 pass
             continue
@@ -263,9 +241,6 @@ async def run_once(bot: Bot, today: date | None = None) -> None:
 
 
 async def notify_loop(bot: Bot) -> None:
-    if channel_id() is None:
-        log.warning("CHANNEL_ID не задан — напоминания выключены")
-        return
     while True:
         now = datetime.now()
         target = now.replace(hour=NOTIFY_HOUR, minute=0, second=0, microsecond=0)
