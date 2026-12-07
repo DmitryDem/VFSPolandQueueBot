@@ -5,6 +5,7 @@
 2. Логгер ID тем: Bot API не умеет перечислять темы форума, поэтому для каждого
    сообщения в группе пишем в лог название темы и её message_thread_id.
 """
+import asyncio
 import json
 import logging
 from pathlib import Path
@@ -59,6 +60,40 @@ async def report_in_topic(message: Message) -> None:
     except Exception:
         # пользователь ещё не открывал личку с ботом — написать ему нельзя
         log.info("cannot DM user %s", message.from_user.id)
+
+
+GROUP_CMD_TTL = 60  # сек: подсказка и команда пользователя в группе удаляются
+
+
+@router.message(Command("my", "stats", "notify", "queue", "mine", "near", "docs"))
+async def command_in_group(message: Message) -> None:
+    """Команда бота, написанная в группе (чаще всего — нажатие на «/my» в чужом сообщении):
+    бот в группе команды не выполняет — отвечаем кнопкой-ссылкой в личку и через минуту
+    убираем и подсказку, и команду, чтобы не засорять чат."""
+    from src import stats  # локальный импорт против цикла
+
+    cmd = (message.text or "").split(maxsplit=1)[0].split("@")[0].lstrip("/").lower()
+    if cmd not in stats.DEEP_LINKS:
+        return
+    url = f"{stats.BOT_URL}?start={stats.DEEP_LINKS[cmd]}"
+    try:
+        reply = await message.reply(
+            f"Команда /{cmd} работает в личке с ботом, а не в группе.",
+            reply_markup=InlineKeyboardMarkup(
+                inline_keyboard=[[InlineKeyboardButton(text="🤖 Открыть в боте", url=url)]]
+            ),
+        )
+    except Exception:
+        log.info("не удалось ответить на /%s в группе", cmd)
+        return
+    log.info("команда в группе: /%s user=%s thread=%s", cmd, message.from_user and message.from_user.id,
+             message.message_thread_id)
+    await asyncio.sleep(GROUP_CMD_TTL)
+    for m in (reply, message):
+        try:
+            await m.delete()
+        except Exception:
+            pass
 
 
 @router.message()

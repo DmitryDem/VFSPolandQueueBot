@@ -55,6 +55,16 @@ SLOT_MIN_ANKETS = 2         # минимум анкет со слотами в �
 KM_FORECAST_MIN_EVENTS = 8  # минимум писем для KM-оценки в персональном прогнозе (город×тип)
 
 BOT_TAG = "@Visa_Poland_Info_Bot"
+BOT_URL = "https://t.me/" + BOT_TAG.lstrip("@")
+# payload deep-link'ов `?start=...` для команд: в постах группы вместо «/my» ставим ссылку,
+# иначе нажатие на /my отправляет команду в чат, а бот в группе на команды не отвечает
+DEEP_LINKS = {"my": "menu_my", "stats": "menu_stats", "notify": "notify", "queue": "menu_queue",
+              "mine": "menu_mine", "docs": "docs", "report": "go", "near": "menu_mine", "start": "go"}
+
+
+def deep_link(cmd: str, text: str) -> str:
+    """HTML-ссылка на команду бота в личке: deep_link("my", "мой прогноз")."""
+    return f'<a href="{BOT_URL}?start={DEEP_LINKS[cmd]}">{text}</a>'
 
 # палитра графиков (валидированная, светлая тема)
 SURFACE = "#fcfcfb"
@@ -1173,7 +1183,7 @@ def build_daily_summary(
         lines.append("")
     else:
         lines.append("🗂 <b>Очередь по городам и типам виз — на карточках ниже.</b>")
-    lines.append(f"Подробнее и графики — /stats в личке с ботом. {BOT_TAG}")
+    lines.append(f"Подробнее и графики — {deep_link('stats', 'статистика в личке с ботом')}. {BOT_TAG}")
     return "\n".join(lines)
 
 

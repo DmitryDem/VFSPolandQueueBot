@@ -122,7 +122,8 @@ async def daily_summary_loop(bot: Bot) -> None:
 def _wave_caption(wave: date, title: str, n: int, updated: bool) -> str:
     tail = " (уточнено на следующий день)" if updated else ""
     return (f"📬 <b>Раздача {wave:%d.%m} — {title}</b>: по анкетам участников за день {n} писем{tail}. "
-            f"Подробнее — /stats, прогноз по своей дате — /my {stats.BOT_TAG}")
+            f"Подробнее — {stats.deep_link('stats', 'статистика')}, "
+            f"{stats.deep_link('my', 'прогноз по своей дате')} {stats.BOT_TAG}")
 
 
 async def _refresh_wave_posts(bot: Bot, wave: date) -> int:
@@ -264,7 +265,7 @@ def _cards_caption(stats_topic: int) -> str:
     return (
         f"📊 <b>Очередь VFS на {datetime.now():%d.%m.%Y} — по округам</b>\n"
         f"Подробности и графики — в теме <a href=\"{stats_link}\">«Статистика»</a>, "
-        f"личный прогноз по своей дате — /my в личке с ботом {stats.BOT_TAG}"
+        f"{stats.deep_link('my', 'личный прогноз по своей дате')} — в личке с ботом {stats.BOT_TAG}"
     )
 
 

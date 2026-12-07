@@ -20,7 +20,7 @@ from datetime import date, datetime, timedelta
 
 from aiogram import Bot, F, Router
 from aiogram.exceptions import TelegramForbiddenError
-from aiogram.filters import Command
+from aiogram.filters import Command, CommandStart
 from aiogram.types import Message
 
 from src import db, stats
@@ -60,6 +60,12 @@ def _fmt(d: date) -> str:
 
 
 # ---------- команда ----------
+
+@router.message(CommandStart(deep_link=True, magic=F.args == "notify"))
+async def notify_deeplink(message: Message, bot: Bot) -> None:
+    """Ссылка «напомнить» из постов группы: то же, что /notify."""
+    await cmd_notify(message, bot)
+
 
 @router.message(Command("notify"))
 async def cmd_notify(message: Message, bot: Bot) -> None:
