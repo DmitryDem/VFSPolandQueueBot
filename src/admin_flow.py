@@ -370,7 +370,12 @@ async def cmd_ban(message: Message, command: CommandObject) -> None:
         if not rows:
             await message.answer("Чёрный список пуст. Использование: <code>/ban 123456 причина</code> или <code>/ban @nick</code>")
             return
-        lines = [f"• <code>{r['user_id']}</code> — {r['reason'] or 'без причины'} ({r['created_at'][:10]})" for r in rows]
+        activity.flush()
+        lines = []
+        for r in rows:
+            n, last = activity.banned_attempts(r["user_id"], r["created_at"])
+            knock = f" · после бана {n} попыток, последняя {activity.fmt_local_dt(last)}" if n else " · после бана тишина"
+            lines.append(f"• <code>{r['user_id']}</code> — {r['reason'] or 'без причины'} ({r['created_at'][:10]}){knock}")
         await message.answer("🚫 <b>Чёрный список</b> (" + str(len(rows)) + "):\n" + "\n".join(lines))
         return
     uid = _resolve_user(parts[0])

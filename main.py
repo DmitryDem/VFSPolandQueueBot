@@ -329,8 +329,8 @@ async def main() -> None:
     )
     dp = Dispatcher()
     dp.errors.register(on_error)
+    dp.update.outer_middleware(ActionMiddleware())  # журнал действий (src/activity.py), в т.ч. попытки забаненных
     dp.update.outer_middleware(BanMiddleware())  # забаненные (src/ban.py) не доходят до роутеров
-    dp.update.outer_middleware(ActionMiddleware())  # журнал действий (src/activity.py)
     dp.include_router(captcha_router)
     dp.include_router(admin_router)
     dp.include_router(docs_router)

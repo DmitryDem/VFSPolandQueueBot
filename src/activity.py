@@ -82,10 +82,17 @@ class ActionMiddleware(BaseMiddleware):
             try:
                 hit = _kind(event)
                 if hit:
-                    record(*hit)
+                    uid, kind = hit
+                    # забаненный: действие пишем с пометкой, апдейт дальше отбросит BanMiddleware
+                    record(uid, "banned:" + kind if ban.is_banned(uid) else kind)
             except Exception:
                 log.exception("ActionMiddleware")
         return await handler(event, data)
+
+
+def banned_attempts(user_id: int, since: str) -> tuple[int, str | None]:
+    """(попыток после бана, время последней в UTC-ISO) по журналу действий."""
+    return db.banned_attempts(user_id, since)
 
 
 # ---------- поиск сканеров ----------
@@ -164,6 +171,10 @@ def _fmt_local(iso: str) -> str:
     return datetime.fromisoformat(iso).astimezone().strftime("%H:%M")
 
 
+def fmt_local_dt(iso: str) -> str:
+    return datetime.fromisoformat(iso).astimezone().strftime("%d.%m %H:%M")
+
+
 async def candidate_card(bot: Bot, c: Candidate, chat_id: int) -> tuple[str, InlineKeyboardMarkup]:
     name, member = f"<code>{c.user_id}</code>", "?"
     try:
@@ -207,6 +218,24 @@ async def send_scan_report(bot: Bot, day: date, admin_id: int, chat_id: int, adm
     return len(cands)
 
 
+async def banned_knocks_text(bot: Bot, day: date) -> str | None:
+    """«Забаненные стучались» за день: ник, попыток, последняя — или None, если никто."""
+    a, b = _day_range(day)
+    rows = db.banned_knocks(a, b)
+    if not rows:
+        return None
+    lines = []
+    for r in rows:
+        name = f"<code>{r['user_id']}</code>"
+        try:
+            ch = await bot.get_chat(r["user_id"])
+            name = f"@{ch.username}" if ch.username else (ch.full_name or name)
+        except Exception:
+            pass
+        lines.append(f"• {name} — {r['n']} раз, последняя {_fmt_local(r['last'])}")
+    return "🚪 <b>Забаненные стучались в бота</b>:\n" + "\n".join(lines)
+
+
 async def activity_loop(bot: Bot, chat_id: int, admins: set[int]) -> None:
     """Раз в минуту сбрасывает буфер действий в БД; в SCAN_REPORT_HOUR — отчёт за вчера и чистка."""
     admin = os.environ.get("ADMIN_CHAT_ID")
@@ -222,7 +251,11 @@ async def activity_loop(bot: Bot, chat_id: int, admins: set[int]) -> None:
             last_report = now.date()
             try:
                 pruned = db.actions_prune(ACTIONS_KEEP_DAYS)
-                n = await send_scan_report(bot, now.date() - timedelta(days=1), int(admin), chat_id, admins) if admin else 0
+                yday = now.date() - timedelta(days=1)
+                n = await send_scan_report(bot, yday, int(admin), chat_id, admins) if admin else 0
+                knocks = await banned_knocks_text(bot, yday) if admin else None
+                if knocks:
+                    await bot.send_message(int(admin), knocks)
                 log.info("Отчёт о сканерах: кандидатов %d; удалено старых действий %d", n, pruned)
             except Exception:
                 log.exception("Ошибка отчёта о сканерах")

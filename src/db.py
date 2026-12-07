@@ -455,6 +455,21 @@ def events_between(a: str, b: str) -> list[sqlite3.Row]:
                             "ORDER BY id", (a, b)).fetchall()
 
 
+def banned_attempts(user_id: int, since: str) -> tuple[int, str | None]:
+    with _connect() as conn:
+        r = conn.execute("SELECT COUNT(*), MAX(created_at) FROM actions WHERE user_id = ? AND created_at >= ? "
+                         "AND kind LIKE 'banned:%'", (user_id, since)).fetchone()
+        return r[0], r[1]
+
+
+def banned_knocks(a: str, b: str) -> list[sqlite3.Row]:
+    """Попытки забаненных за период: user_id, n, last."""
+    with _connect() as conn:
+        return conn.execute("SELECT user_id, COUNT(*) AS n, MAX(created_at) AS last FROM actions "
+                            "WHERE kind LIKE 'banned:%' AND created_at >= ? AND created_at < ? "
+                            "GROUP BY user_id ORDER BY n DESC", (a, b)).fetchall()
+
+
 def actions_prune(days: int) -> int:
     cutoff = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat(timespec="seconds")
     with _connect() as conn:
