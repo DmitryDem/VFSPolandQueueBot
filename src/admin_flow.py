@@ -16,7 +16,7 @@ from aiogram.exceptions import TelegramBadRequest
 from aiogram.filters import Command, CommandObject, CommandObject
 from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
 
-from src import db, stats
+from src import ban, db, stats
 from src.report_flow import (CHAT_ID, CITIES, VISA_TYPES, _retire_invite, _update_invite, admin_ids, build_post_text_from_row,
                              fmt, post_kb, post_link, row_author, row_to_data, user_label)
 
@@ -349,6 +349,65 @@ async def who_suspect(callback: CallbackQuery) -> None:
     await callback.message.edit_text(_who_card(row) + f"\n\n<b>{verdict}</b> · {how}",
                                      reply_markup=_who_kb(row), disable_web_page_preview=True)
     await callback.answer("Готово")
+
+
+def _resolve_user(arg: str) -> int | None:
+    """user_id по числу или по @нику (ник — через анкеты пользователя)."""
+    if arg.lstrip("-").isdigit():
+        return int(arg)
+    rows = db.reports_by_username(arg)
+    return rows[0]["user_id"] if rows else None
+
+
+@router.message(Command("ban"))
+async def cmd_ban(message: Message, command: CommandObject) -> None:
+    """Админ: /ban <id|@nick> [причина] — в чёрный список бота и бан в группе; /ban — список."""
+    if not _is_admin(message.from_user.id):
+        return
+    parts = (command.args or "").split(maxsplit=1)
+    if not parts:
+        rows = db.banned_all()
+        if not rows:
+            await message.answer("Чёрный список пуст. Использование: <code>/ban 123456 причина</code> или <code>/ban @nick</code>")
+            return
+        lines = [f"• <code>{r['user_id']}</code> — {r['reason'] or 'без причины'} ({r['created_at'][:10]})" for r in rows]
+        await message.answer("🚫 <b>Чёрный список</b> (" + str(len(rows)) + "):\n" + "\n".join(lines))
+        return
+    uid = _resolve_user(parts[0])
+    if uid is None:
+        await message.answer(f"Не нашёл пользователя {parts[0]}: по нику ищу только среди авторов анкет, укажите id.")
+        return
+    if uid in admin_ids():
+        await message.answer("Админа банить не буду.")
+        return
+    reason = parts[1].strip() if len(parts) > 1 else None
+    ban.ban(uid, reason)
+    try:
+        await message.bot.ban_chat_member(CHAT_ID, uid)
+        group = "в группе забанен"
+    except TelegramBadRequest as e:
+        group = f"в группе не забанен: {e}"
+    db.notify_delete(uid)
+    await message.answer(f"🚫 <code>{uid}</code> в чёрном списке бота, {group}.")
+
+
+@router.message(Command("unban"))
+async def cmd_unban(message: Message, command: CommandObject) -> None:
+    """Админ: /unban <id|@nick> — убрать из чёрного списка и снять бан в группе."""
+    if not _is_admin(message.from_user.id):
+        return
+    arg = (command.args or "").strip()
+    uid = _resolve_user(arg) if arg else None
+    if uid is None:
+        await message.answer("Использование: <code>/unban 123456</code> или <code>/unban @nick</code>")
+        return
+    ban.unban(uid)
+    try:
+        await message.bot.unban_chat_member(CHAT_ID, uid, only_if_banned=True)
+        group = "бан в группе снят"
+    except TelegramBadRequest as e:
+        group = f"в группе: {e}"
+    await message.answer(f"✅ <code>{uid}</code> убран из чёрного списка, {group}.")
 
 
 @router.message(Command("who"))

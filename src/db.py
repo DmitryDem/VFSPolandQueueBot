@@ -52,6 +52,11 @@ CREATE TABLE IF NOT EXISTS wave_posts (
     created_at TEXT NOT NULL,
     PRIMARY KEY (wave, district, chat_id)
 );
+CREATE TABLE IF NOT EXISTS banned (
+    user_id INTEGER PRIMARY KEY,      -- чёрный список бота (src/ban.py): апдейты игнорируются
+    reason TEXT,
+    created_at TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS notify_subs (
     user_id INTEGER PRIMARY KEY,      -- подписка на напоминания /notify (src/notify.py)
     created_at TEXT NOT NULL,
@@ -422,6 +427,29 @@ def wave_posts(wave: str) -> list[sqlite3.Row]:
 def wave_posts_delete(wave: str) -> None:
     with _connect() as conn:
         conn.execute("DELETE FROM wave_posts WHERE wave = ?", (wave,))
+
+
+# ---------- чёрный список ----------
+
+def banned_ids() -> set[int]:
+    with _connect() as conn:
+        return {r[0] for r in conn.execute("SELECT user_id FROM banned").fetchall()}
+
+
+def banned_all() -> list[sqlite3.Row]:
+    with _connect() as conn:
+        return conn.execute("SELECT * FROM banned ORDER BY created_at").fetchall()
+
+
+def ban_add(user_id: int, reason: str | None) -> None:
+    with _connect() as conn:
+        conn.execute("INSERT OR REPLACE INTO banned (user_id, reason, created_at) VALUES (?, ?, ?)",
+                     (user_id, reason, _now()))
+
+
+def ban_delete(user_id: int) -> None:
+    with _connect() as conn:
+        conn.execute("DELETE FROM banned WHERE user_id = ?", (user_id,))
 
 
 # ---------- подписки на напоминания ----------

@@ -16,6 +16,7 @@ from aiogram.types import (
 from dotenv import load_dotenv
 
 from src import cards, db, stats
+from src.ban import BanMiddleware
 from src.admin_flow import _redraw_public
 from src.admin_flow import router as admin_router
 from src.browse_flow import router as browse_router
@@ -327,6 +328,7 @@ async def main() -> None:
     )
     dp = Dispatcher()
     dp.errors.register(on_error)
+    dp.update.outer_middleware(BanMiddleware())  # забаненные (src/ban.py) не доходят до роутеров
     dp.include_router(captcha_router)
     dp.include_router(admin_router)
     dp.include_router(docs_router)

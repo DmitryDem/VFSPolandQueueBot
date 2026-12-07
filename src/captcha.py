@@ -21,6 +21,7 @@ from aiogram.types import (
     Message,
 )
 
+from src import ban
 log = logging.getLogger("captcha")
 
 TOPICS = json.loads(
@@ -44,6 +45,13 @@ router = Router()
 async def on_join_request(event: ChatJoinRequest, bot: Bot) -> None:
     user = event.from_user
     if user.is_bot:
+        return
+    if ban.is_banned(user.id):
+        try:
+            await bot.decline_chat_join_request(CHAT_ID, user.id)
+        except Exception:
+            log.exception("decline_chat_join_request user=%s", user.id)
+        log.info("заявка от забаненного отклонена: user=%s", user.id)
         return
     try:
         await bot.send_message(
