@@ -16,6 +16,7 @@ from aiogram.types import (
 from dotenv import load_dotenv
 
 from src import cards, db, stats
+from src.activity import ActionMiddleware, activity_loop
 from src.ban import BanMiddleware
 from src.admin_flow import _redraw_public
 from src.admin_flow import router as admin_router
@@ -24,7 +25,7 @@ from src.captcha import router as captcha_router
 from src.docs_flow import router as docs_router
 from src.notify import notify_loop
 from src.notify import router as notify_router
-from src.report_flow import CHAT_ID, CITIES, TOPICS, VISA_TYPES, router
+from src.report_flow import CHAT_ID, CITIES, TOPICS, VISA_TYPES, admin_ids, router
 from src.stats_flow import router as stats_router
 from src.topic_logger import router as topic_router
 
@@ -329,6 +330,7 @@ async def main() -> None:
     dp = Dispatcher()
     dp.errors.register(on_error)
     dp.update.outer_middleware(BanMiddleware())  # забаненные (src/ban.py) не доходят до роутеров
+    dp.update.outer_middleware(ActionMiddleware())  # журнал действий (src/activity.py)
     dp.include_router(captcha_router)
     dp.include_router(admin_router)
     dp.include_router(docs_router)
@@ -366,6 +368,7 @@ async def main() -> None:
     asyncio.create_task(membership_refresh_loop(bot))
     asyncio.create_task(notify_loop(bot))
     asyncio.create_task(wave_report_loop(bot))
+    asyncio.create_task(activity_loop(bot, CHAT_ID, admin_ids()))
     await dp.start_polling(bot)
 
 

@@ -1,6 +1,6 @@
 """Хранилище отчётов пользователей (SQLite)."""
 import sqlite3
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 DB_PATH = Path(__file__).resolve().parent.parent / "data" / "reports.db"
@@ -52,6 +52,13 @@ CREATE TABLE IF NOT EXISTS wave_posts (
     created_at TEXT NOT NULL,
     PRIMARY KEY (wave, district, chat_id)
 );
+CREATE TABLE IF NOT EXISTS actions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER NOT NULL,
+    kind TEXT NOT NULL,               -- команда, cb:<префикс кнопки>, msg, join (src/activity.py)
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_actions_created ON actions (created_at);
 CREATE TABLE IF NOT EXISTS banned (
     user_id INTEGER PRIMARY KEY,      -- чёрный список бота (src/ban.py): апдейты игнорируются
     reason TEXT,
@@ -427,6 +434,31 @@ def wave_posts(wave: str) -> list[sqlite3.Row]:
 def wave_posts_delete(wave: str) -> None:
     with _connect() as conn:
         conn.execute("DELETE FROM wave_posts WHERE wave = ?", (wave,))
+
+
+# ---------- журнал действий (src/activity.py) ----------
+
+def actions_add_many(rows: list[tuple[int, str, str]]) -> None:
+    with _connect() as conn:
+        conn.executemany("INSERT INTO actions (user_id, kind, created_at) VALUES (?, ?, ?)", rows)
+
+
+def actions_between(a: str, b: str) -> list[sqlite3.Row]:
+    with _connect() as conn:
+        return conn.execute("SELECT user_id, kind, created_at FROM actions WHERE created_at >= ? AND created_at < ? "
+                            "ORDER BY id", (a, b)).fetchall()
+
+
+def events_between(a: str, b: str) -> list[sqlite3.Row]:
+    with _connect() as conn:
+        return conn.execute("SELECT user_id, event, created_at FROM events WHERE created_at >= ? AND created_at < ? "
+                            "ORDER BY id", (a, b)).fetchall()
+
+
+def actions_prune(days: int) -> int:
+    cutoff = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat(timespec="seconds")
+    with _connect() as conn:
+        return conn.execute("DELETE FROM actions WHERE created_at < ?", (cutoff,)).rowcount
 
 
 # ---------- чёрный список ----------

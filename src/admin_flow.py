@@ -9,14 +9,14 @@ import asyncio
 import re
 from dataclasses import dataclass
 import logging
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 
 from aiogram import F, Router
 from aiogram.exceptions import TelegramBadRequest
 from aiogram.filters import Command, CommandObject, CommandObject
 from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
 
-from src import ban, db, stats
+from src import activity, ban, db, stats
 from src.report_flow import (CHAT_ID, CITIES, VISA_TYPES, _retire_invite, _update_invite, admin_ids, build_post_text_from_row,
                              fmt, post_kb, post_link, row_author, row_to_data, user_label)
 
@@ -381,14 +381,59 @@ async def cmd_ban(message: Message, command: CommandObject) -> None:
         await message.answer("Админа банить не буду.")
         return
     reason = parts[1].strip() if len(parts) > 1 else None
-    ban.ban(uid, reason)
-    try:
-        await message.bot.ban_chat_member(CHAT_ID, uid)
-        group = "в группе забанен"
-    except TelegramBadRequest as e:
-        group = f"в группе не забанен: {e}"
-    db.notify_delete(uid)
+    group = await _ban_everywhere(message.bot, uid, reason)
     await message.answer(f"🚫 <code>{uid}</code> в чёрном списке бота, {group}.")
+
+
+async def _ban_everywhere(bot, uid: int, reason: str | None) -> str:
+    ban.ban(uid, reason)
+    db.notify_delete(uid)
+    try:
+        await bot.ban_chat_member(CHAT_ID, uid)
+        return "в группе забанен"
+    except TelegramBadRequest as e:
+        return f"в группе не забанен: {e}"
+
+
+@router.message(Command("scan"))
+async def cmd_scan(message: Message, command: CommandObject) -> None:
+    """Админ: /scan — сканеры за вчера; /scan сегодня; /scan 2026-12-04."""
+    if not _is_admin(message.from_user.id):
+        return
+    arg = (command.args or "").strip().lower()
+    if arg in ("сегодня", "today"):
+        day = date.today()
+    elif arg:
+        try:
+            day = _d(arg)
+        except ValueError:
+            await message.answer("Использование: <code>/scan</code> (вчера), <code>/scan сегодня</code>, <code>/scan 2026-12-04</code>")
+            return
+    else:
+        day = date.today() - timedelta(days=1)
+    activity.flush()
+    n = await activity.send_scan_report(message.bot, day, message.chat.id, CHAT_ID, admin_ids())
+    if not n:
+        await message.answer(f"За {day:%d.%m} подозрительной активности нет.")
+
+
+@router.callback_query(F.data.startswith("scan:"))
+async def scan_decision(callback: CallbackQuery) -> None:
+    if not _is_admin(callback.from_user.id):
+        await callback.answer()
+        return
+    _, action, uid = callback.data.split(":")
+    uid = int(uid)
+    if action == "ban":
+        group = await _ban_everywhere(callback.bot, uid, f"сканер: отчёт /scan {date.today():%d.%m}")
+        tail = f"🚫 Забанен, {group}."
+    else:
+        tail = "✅ Пропущено."
+    try:
+        await callback.message.edit_text(callback.message.html_text + "\n\n" + tail)
+    except TelegramBadRequest:
+        pass
+    await callback.answer()
 
 
 @router.message(Command("unban"))

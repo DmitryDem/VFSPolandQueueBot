@@ -1,0 +1,228 @@
+"""Журнал действий пользователей и поиск «сканеров» функционала бота.
+
+ActionMiddleware (outer, уровень Update) пишет по строке на каждое действие: команда в личке
+или группе, нажатие кнопки (префикс callback-данных), ввод текста в личке, заявка на вступление.
+Текст сообщений не сохраняется. Строки копятся в памяти и сбрасываются в таблицу `actions`
+раз в FLUSH_SEC или при переполнении буфера; хранятся ACTIONS_KEEP_DAYS дней.
+
+scan_candidates(day) — пользователи с профилем сканера: много действий и ни одной сохранённой
+анкеты, либо несколько прогонов анкеты до даты постановки без сохранения, либо перебор разделов
+/docs. activity_loop ежедневно в SCAN_REPORT_HOUR шлёт админу карточки за вчера с кнопками
+«Забанить» / «Пропустить» (обработчики — admin_flow) и чистит старые строки."""
+import asyncio
+import logging
+import os
+from dataclasses import dataclass, field
+from datetime import date, datetime, time, timedelta, timezone
+from typing import Any, Awaitable, Callable
+
+from aiogram import BaseMiddleware, Bot
+from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, TelegramObject, Update
+
+from src import ban, db
+
+log = logging.getLogger("activity")
+
+FLUSH_SEC = 60
+BUFFER_MAX = 200
+ACTIONS_KEEP_DAYS = 30
+SCAN_REPORT_HOUR = 8          # утренний отчёт админу за вчера (локальное время)
+SCAN_MIN_ACTIONS = 25         # действий за день без единого сохранения анкеты
+SCAN_MIN_PASSES = 4           # прогонов анкеты до даты постановки без сохранения
+SCAN_MIN_DOCS = 6             # открытых разделов /docs без сохранения
+# callback-префиксы, у которых важен и второй сегмент (раздел документов, город)
+_DETAIL_PREFIXES = {"docs", "qcity", "lcity", "qvisa", "lvisa", "mgo"}
+
+_buffer: list[tuple[int, str, str]] = []
+
+
+def _kind(update: Update) -> tuple[int, str] | None:
+    """(user_id, вид действия) или None, если действие не учитываем (болтовня в группе и т.п.)."""
+    msg = update.message
+    if msg is not None and msg.from_user is not None:
+        text = msg.text or ""
+        if text.startswith("/"):
+            cmd = text.split(maxsplit=1)[0].split("@")[0].lower()
+            return msg.from_user.id, cmd
+        if msg.chat.type == "private":
+            return msg.from_user.id, "msg"
+        return None
+    cq = update.callback_query
+    if cq is not None and cq.data:
+        parts = cq.data.split(":")
+        keep = 2 if parts[0] in _DETAIL_PREFIXES and len(parts) > 1 else 1
+        return cq.from_user.id, "cb:" + ":".join(parts[:keep])
+    jr = update.chat_join_request
+    if jr is not None:
+        return jr.from_user.id, "join"
+    return None
+
+
+def record(user_id: int, kind: str) -> None:
+    _buffer.append((user_id, kind, datetime.now(timezone.utc).isoformat(timespec="seconds")))
+    if len(_buffer) >= BUFFER_MAX:
+        flush()
+
+
+def flush() -> int:
+    if not _buffer:
+        return 0
+    rows, _buffer[:] = list(_buffer), []
+    try:
+        db.actions_add_many(rows)
+    except Exception:
+        log.exception("не удалось записать действия (%d строк)", len(rows))
+    return len(rows)
+
+
+class ActionMiddleware(BaseMiddleware):
+    async def __call__(self, handler: Callable[[TelegramObject, dict[str, Any]], Awaitable[Any]],
+                       event: TelegramObject, data: dict[str, Any]) -> Any:
+        if isinstance(event, Update):
+            try:
+                hit = _kind(event)
+                if hit:
+                    record(*hit)
+            except Exception:
+                log.exception("ActionMiddleware")
+        return await handler(event, data)
+
+
+# ---------- поиск сканеров ----------
+
+@dataclass
+class Candidate:
+    user_id: int
+    actions: int = 0
+    kinds: set[str] = field(default_factory=set)
+    first: str = ""
+    last: str = ""
+    passes: int = 0        # дошёл до даты постановки (events.queue_date)
+    starts: int = 0
+    saved: int = 0
+    docs: set[str] = field(default_factory=set)
+    cities: set[str] = field(default_factory=set)
+    reasons: list[str] = field(default_factory=list)
+
+    @property
+    def span_min(self) -> int:
+        if not self.first or not self.last:
+            return 0
+        return int((datetime.fromisoformat(self.last) - datetime.fromisoformat(self.first)).total_seconds() // 60)
+
+
+def _day_range(day: date) -> tuple[str, str]:
+    """Границы локальных суток в UTC-ISO (формат created_at в БД)."""
+    start = datetime.combine(day, time()).astimezone(timezone.utc)
+    end = datetime.combine(day + timedelta(days=1), time()).astimezone(timezone.utc)
+    return start.isoformat(timespec="seconds"), end.isoformat(timespec="seconds")
+
+
+def scan_candidates(day: date, admins: set[int] = frozenset()) -> list[Candidate]:
+    a, b = _day_range(day)
+    cands: dict[int, Candidate] = {}
+    for r in db.actions_between(a, b):
+        c = cands.setdefault(r["user_id"], Candidate(r["user_id"]))
+        c.actions += 1
+        c.kinds.add(r["kind"])
+        c.first = c.first or r["created_at"]
+        c.last = r["created_at"]
+        if r["kind"].startswith("cb:docs:"):
+            c.docs.add(r["kind"][8:])
+        elif r["kind"].startswith(("cb:qcity:", "cb:lcity:")):
+            c.cities.add(r["kind"].split(":", 2)[2])
+    for r in db.events_between(a, b):
+        c = cands.setdefault(r["user_id"], Candidate(r["user_id"]))
+        if r["event"] == "queue_date":
+            c.passes += 1
+        elif r["event"] == "start":
+            c.starts += 1
+        elif r["event"] in ("saved_new", "saved_edit"):
+            c.saved += 1
+        if not c.first or r["created_at"] < c.first:
+            c.first = r["created_at"]
+        if r["created_at"] > c.last:
+            c.last = r["created_at"]
+    out = []
+    banned = ban.banned_ids()
+    for c in cands.values():
+        if c.user_id in admins or c.user_id in banned or c.saved:
+            continue
+        if c.actions >= SCAN_MIN_ACTIONS:
+            c.reasons.append(f"{c.actions} действий без сохранения анкеты")
+        if c.passes >= SCAN_MIN_PASSES:
+            c.reasons.append(f"{c.passes} прогонов анкеты до даты постановки, не сохранил")
+        if len(c.docs) >= SCAN_MIN_DOCS:
+            c.reasons.append(f"открыл {len(c.docs)} разделов /docs")
+        if c.reasons:
+            out.append(c)
+    out.sort(key=lambda c: (-c.passes, -c.actions))
+    return out
+
+
+def _fmt_local(iso: str) -> str:
+    return datetime.fromisoformat(iso).astimezone().strftime("%H:%M")
+
+
+async def candidate_card(bot: Bot, c: Candidate, chat_id: int) -> tuple[str, InlineKeyboardMarkup]:
+    name, member = f"<code>{c.user_id}</code>", "?"
+    try:
+        ch = await bot.get_chat(c.user_id)
+        nick = f"@{ch.username}" if ch.username else (ch.full_name or "без имени")
+        name = f"{nick} (<code>{c.user_id}</code>)"
+    except Exception:
+        pass
+    try:
+        m = await bot.get_chat_member(chat_id, c.user_id)
+        member = {"left": "вышел", "kicked": "забанен", "member": "в группе",
+                  "administrator": "админ", "creator": "владелец"}.get(m.status, m.status)
+    except Exception:
+        pass
+    n_rep = len(db.reports_by_user(c.user_id))
+    kinds = ", ".join(sorted(k for k in c.kinds if k != "msg")[:12])
+    lines = [f"🔎 {name} — {member}, анкет: {n_rep}",
+             f"{_fmt_local(c.first)}–{_fmt_local(c.last)} ({c.span_min} мин): действий {c.actions}, "
+             f"стартов {c.starts}, до даты постановки {c.passes} раз, сохранений {c.saved}"]
+    if kinds:
+        lines.append(f"Что трогал: {kinds}")
+    if c.cities:
+        lines.append("Города в /queue: " + ", ".join(sorted(c.cities)))
+    lines.append("Почему: " + "; ".join(c.reasons))
+    kb = InlineKeyboardMarkup(inline_keyboard=[[
+        InlineKeyboardButton(text="🚫 Забанить", callback_data=f"scan:ban:{c.user_id}"),
+        InlineKeyboardButton(text="✅ Пропустить", callback_data=f"scan:skip:{c.user_id}"),
+    ]])
+    return "\n".join(lines), kb
+
+
+async def send_scan_report(bot: Bot, day: date, admin_id: int, chat_id: int, admins: set[int]) -> int:
+    cands = await asyncio.to_thread(scan_candidates, day, admins)
+    if not cands:
+        return 0
+    await bot.send_message(admin_id, f"🕵️ <b>Подозрительная активность за {day:%d.%m}</b>: {len(cands)} чел.")
+    for c in cands[:15]:
+        text, kb = await candidate_card(bot, c, chat_id)
+        await bot.send_message(admin_id, text, reply_markup=kb)
+        await asyncio.sleep(0.3)
+    return len(cands)
+
+
+async def activity_loop(bot: Bot, chat_id: int, admins: set[int]) -> None:
+    """Раз в минуту сбрасывает буфер действий в БД; в SCAN_REPORT_HOUR — отчёт за вчера и чистка."""
+    admin = os.environ.get("ADMIN_CHAT_ID")
+    last_report: date | None = None
+    while True:
+        await asyncio.sleep(FLUSH_SEC)
+        try:
+            flush()
+        except Exception:
+            log.exception("flush actions")
+        now = datetime.now()
+        if now.hour == SCAN_REPORT_HOUR and last_report != now.date():
+            last_report = now.date()
+            try:
+                pruned = db.actions_prune(ACTIONS_KEEP_DAYS)
+                n = await send_scan_report(bot, now.date() - timedelta(days=1), int(admin), chat_id, admins) if admin else 0
+                log.info("Отчёт о сканерах: кандидатов %d; удалено старых действий %d", n, pruned)
+            except Exception:
+                log.exception("Ошибка отчёта о сканерах")
