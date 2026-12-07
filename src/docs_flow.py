@@ -56,8 +56,11 @@ def _section_kb(faq: dict, key: str) -> InlineKeyboardMarkup:
     for i, f in enumerate(faq["sections"].get(key, {}).get("files", [])):
         rows.append([InlineKeyboardButton(text=f["title"], callback_data=f"docs:file:{key}:{i}")])
     if faq.get("anket_url"):
-        rows.append([InlineKeyboardButton(
-            text="📝 Заполнить анкету онлайн (e-Konsulat)", url=faq["anket_url"])])
+        rows.append([InlineKeyboardButton(text="📝 Анкета онлайн — e-Konsulat", url=faq["anket_url"])])
+    if faq.get("eforms_url"):
+        rows.append([InlineKeyboardButton(text="📝 Анкета онлайн — VFS eForms", url=faq["eforms_url"])])
+    if faq.get("pdf_forms_url"):
+        rows.append([InlineKeyboardButton(text="📄 Бланки анкет (PDF, VFS)", url=faq["pdf_forms_url"])])
     if key == "FEES" and faq.get("fee_url"):
         rows.append([InlineKeyboardButton(text="💱 Актуальные сборы (VFS)", url=faq["fee_url"])])
     if key == "SERVICES" and faq.get("services_url"):
