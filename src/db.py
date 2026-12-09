@@ -309,6 +309,12 @@ def reports_by_username(username: str) -> list[sqlite3.Row]:
         ).fetchall()
 
 
+def report_user_ids() -> set[int]:
+    """user_id всех, у кого есть хотя бы одна анкета."""
+    with _connect() as conn:
+        return {r[0] for r in conn.execute("SELECT DISTINCT user_id FROM reports")}
+
+
 def reports_by_user(user_id: int) -> list[sqlite3.Row]:
     """Все анкеты пользователя (для мульти-анкет), свежие сверху."""
     with _connect() as conn:

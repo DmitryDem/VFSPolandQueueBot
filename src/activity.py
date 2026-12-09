@@ -27,9 +27,14 @@ FLUSH_SEC = 60
 BUFFER_MAX = 200
 ACTIONS_KEEP_DAYS = 30
 SCAN_REPORT_HOUR = 8          # утренний отчёт админу за вчера (локальное время)
-SCAN_MIN_ACTIONS = 25         # действий за день без единого сохранения анкеты
 SCAN_MIN_PASSES = 4           # прогонов анкеты до даты постановки без сохранения
-SCAN_MIN_DOCS = 6             # открытых разделов /docs без сохранения
+SCAN_MIN_DOCS = 6             # открытых разделов /docs (без меню/файлов) без сохранения
+SCAN_MIN_CITIES = 5           # городов, просмотренных в /queue или /stale
+SCAN_MIN_BREADTH = 15         # разных функций за день у того, у кого нет ни одной анкеты
+# семейства действий, не говорящие о «сканировании»: шум навигации, ввод текста, заявка
+_NOISE_FAMILIES = {"msg", "join", "captcha", "qpage", "lpage", "back", "qback", "sback",
+                   "keep", "confirm", "pick", "/start"}
+_DOCS_SKIP = {"menu", "file", "back"}   # cb:docs:<x>, не являющиеся разделом
 # callback-префиксы, у которых важен и второй сегмент (раздел документов, город)
 _DETAIL_PREFIXES = {"docs", "qcity", "lcity", "qvisa", "lvisa", "mgo"}
 
@@ -109,6 +114,8 @@ class Candidate:
     saved: int = 0
     docs: set[str] = field(default_factory=set)
     cities: set[str] = field(default_factory=set)
+    families: set[str] = field(default_factory=set)   # разные функции без шума
+    has_anketa: bool = False
     reasons: list[str] = field(default_factory=list)
 
     @property
@@ -125,7 +132,15 @@ def _day_range(day: date) -> tuple[str, str]:
     return start.isoformat(timespec="seconds"), end.isoformat(timespec="seconds")
 
 
+def _family(kind: str) -> str:
+    """cb:qcity:Минск -> qcity, /stats -> /stats."""
+    return kind.split(":")[1] if kind.startswith("cb:") else kind
+
+
 def scan_candidates(day: date, admins: set[int] = frozenset()) -> list[Candidate]:
+    """Признаки сканера: много прогонов анкеты без сохранения, обход многих городов или
+    разделов /docs, либо (у того, кто ни разу не сохранял анкету) много РАЗНЫХ функций за день.
+    Сырое число действий не считается: обычный человек листает очередь десятками страниц."""
     a, b = _day_range(day)
     cands: dict[int, Candidate] = {}
     for r in db.actions_between(a, b):
@@ -134,8 +149,12 @@ def scan_candidates(day: date, admins: set[int] = frozenset()) -> list[Candidate
         c.kinds.add(r["kind"])
         c.first = c.first or r["created_at"]
         c.last = r["created_at"]
+        fam = _family(r["kind"])
+        if fam not in _NOISE_FAMILIES:
+            c.families.add(fam)
         if r["kind"].startswith("cb:docs:"):
-            c.docs.add(r["kind"][8:])
+            if r["kind"][8:] not in _DOCS_SKIP:
+                c.docs.add(r["kind"][8:])
         elif r["kind"].startswith(("cb:qcity:", "cb:lcity:")):
             c.cities.add(r["kind"].split(":", 2)[2])
     for r in db.events_between(a, b):
@@ -152,18 +171,22 @@ def scan_candidates(day: date, admins: set[int] = frozenset()) -> list[Candidate
             c.last = r["created_at"]
     out = []
     banned = ban.banned_ids()
+    with_anketa = db.report_user_ids()
     for c in cands.values():
         if c.user_id in admins or c.user_id in banned or c.saved:
             continue
-        if c.actions >= SCAN_MIN_ACTIONS:
-            c.reasons.append(f"{c.actions} действий без сохранения анкеты")
+        c.has_anketa = c.user_id in with_anketa
         if c.passes >= SCAN_MIN_PASSES:
             c.reasons.append(f"{c.passes} прогонов анкеты до даты постановки, не сохранил")
+        if len(c.cities) >= SCAN_MIN_CITIES:
+            c.reasons.append(f"просмотрел очередь {len(c.cities)} городов")
         if len(c.docs) >= SCAN_MIN_DOCS:
             c.reasons.append(f"открыл {len(c.docs)} разделов /docs")
+        if not c.has_anketa and len(c.families) >= SCAN_MIN_BREADTH:
+            c.reasons.append(f"{len(c.families)} разных функций за {c.span_min} мин, анкеты нет")
         if c.reasons:
             out.append(c)
-    out.sort(key=lambda c: (-c.passes, -c.actions))
+    out.sort(key=lambda c: (-c.passes, -len(c.families), -c.actions))
     return out
 
 
@@ -193,7 +216,8 @@ async def candidate_card(bot: Bot, c: Candidate, chat_id: int) -> tuple[str, Inl
     kinds = ", ".join(sorted(k for k in c.kinds if k != "msg")[:12])
     lines = [f"🔎 {name} — {member}, анкет: {n_rep}",
              f"{_fmt_local(c.first)}–{_fmt_local(c.last)} ({c.span_min} мин): действий {c.actions}, "
-             f"стартов {c.starts}, до даты постановки {c.passes} раз, сохранений {c.saved}"]
+             f"функций {len(c.families)}, стартов {c.starts}, до даты постановки {c.passes} раз, "
+             f"сохранений {c.saved}"]
     if kinds:
         lines.append(f"Что трогал: {kinds}")
     if c.cities:
