@@ -1,7 +1,9 @@
 """Админ-инструменты (личка администратора).
 
 /stale — найти «мёртвые» анкеты: без письма, позади фронта своего города×визы, автор вышел
-из чата. На каждую — карточка с кнопками «Удалить» / «Оставить». Удаление повторяет ручной
+из чата. Сначала сводка: как понят фильтр и сколько анкет подходит, с кнопками «Показать» /
+«Отмена» (защита от опечатки вроде «2д» вместо «2м»). Затем на каждую — карточка с кнопками
+«Удалить» / «Оставить». Удаление повторяет ручной
 флоу зачисток: пост в теме удаляется (или, если старше 48 ч, заменяется заглушкой без кнопок),
 запись в ленте приглашений снимается, строка удаляется из БД, кеш статистики сбрасывается.
 """
@@ -12,7 +14,7 @@ import logging
 from datetime import date, datetime, timedelta
 
 from aiogram import F, Router
-from aiogram.exceptions import TelegramBadRequest
+from aiogram.exceptions import TelegramBadRequest, TelegramRetryAfter
 from aiogram.filters import Command, CommandObject, CommandObject
 from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
 
@@ -45,11 +47,17 @@ _VISA_ALIASES = {"c": ["C_OTHER"], "d": [k for k in VISA_TYPES if k.startswith("
                  "student": ["D_STUDENT"], "karta": ["D_KARTA"], "кп": ["D_KARTA"]}
 
 
+STALE_MAX_CARDS = 60          # больше карточек за раз не шлём — пусть уточнят фильтр
+# подобранные /stale анкеты, ждущие подтверждения «Показать»: message_id сводки -> данные
+_stale_pending: dict[int, dict] = {}
+
+
 @dataclass
 class StaleArgs:
     online: bool = False
     lag_days: int = 0          # минимальное отставание от фронта, дней очереди
     lag_text: str = ""         # « на ≥ 2 дн.» / « на ≥ 1 мес.»
+    unit: str = "m"            # "d" — срок задан в днях, "m" — в месяцах
     visas: list[str] | None = None
     city: str | None = None
 
@@ -89,7 +97,36 @@ def _parse_stale_args(args: str | None) -> StaleArgs:
     if num:
         a.lag_days = num if unit == "d" else num * MONTH_DAYS
         a.lag_text = f" на ≥ {num} {'дн.' if unit == 'd' else 'мес.'}"
+        a.unit = unit
     return a
+
+
+def _stale_filter_text(a: StaleArgs) -> str:
+    """Как бот понял аргументы /stale — чтобы опечатка была видна до карточек."""
+    lines = ["• автор: " + ("<b>ещё в чате</b>" if a.online else "<b>вышел из чата</b>")]
+    if a.lag_days:
+        unit = "дн." if a.unit == "d" else "мес."
+        warn = " ⚠️ в днях, не в месяцах" if a.unit == "d" else ""
+        lines.append(f"• отставание от фронта: <b>≥ {a.lag_days if a.unit == 'd' else a.lag_days // MONTH_DAYS} {unit}</b>{warn}")
+    else:
+        lines.append("• отставание от фронта: любое")
+    lines.append("• виза: " + ("<b>" + ", ".join(VISA_TYPES.get(v, v) for v in a.visas) + "</b>" if a.visas else "любая"))
+    lines.append("• город: " + (f"<b>{a.city}</b>" if a.city else "любой"))
+    return "\n".join(lines)
+
+
+async def _send_stale_cards(message: Message, picked: list, online: bool) -> None:
+    today = date.today()
+    for r in sorted(picked, key=lambda x: (_d(x["queue_date"]) - _d(x["front"])).days)[:STALE_MAX_CARDS]:
+        text, kb = _card(r, today, in_chat=online)
+        try:
+            await message.answer(text, reply_markup=kb)
+        except TelegramRetryAfter as e:   # flood control — подождать и повторить один раз
+            await asyncio.sleep(e.retry_after + 1)
+            await message.answer(text, reply_markup=kb)
+        await asyncio.sleep(0.3)
+    if len(picked) > STALE_MAX_CARDS:
+        await message.answer(f"Показаны первые {STALE_MAX_CARDS} из {len(picked)} — уточните фильтр (город, виза, срок).")
 
 
 def _card(r, today: date, in_chat: bool = False) -> tuple[str, InlineKeyboardMarkup]:
@@ -154,15 +191,17 @@ async def cmd_stale(message: Message, command: CommandObject) -> None:
             f"Позади фронта{lag_txt} {len(rows)} анкет, но с условием «{who}» — ни одной."
         )
         return
+    _stale_pending[status.message_id] = {"ids": [r["id"] for r in picked], "online": online}
+    kb = InlineKeyboardMarkup(inline_keyboard=[[
+        InlineKeyboardButton(text=f"📋 Показать {len(picked)} карточек", callback_data=f"stale:show:{status.message_id}"),
+        InlineKeyboardButton(text="✖️ Отмена", callback_data=f"stale:cancel:{status.message_id}"),
+    ]])
     await status.edit_text(
-        f"Позади фронта{lag_txt} <b>{len(rows)}</b> анкет; {who} — <b>{len(picked)}</b>. "
-        "Карточки ниже, решение по каждой 👇"
+        f"<b>/stale</b> — фильтр понят так:\n{_stale_filter_text(a)}\n\n"
+        f"Позади фронта{lag_txt} без письма: <b>{len(rows)}</b>, из них {who}: <b>{len(picked)}</b>.\n"
+        "Показать карточки с кнопками удаления?",
+        reply_markup=kb,
     )
-    today = date.today()
-    for r in sorted(picked, key=lambda x: (_d(x["queue_date"]) - _d(x["front"])).days):
-        text, kb = _card(r, today, in_chat=online)
-        await message.answer(text, reply_markup=kb)
-        await asyncio.sleep(0.15)
 
 
 @router.callback_query(F.data.startswith("stale:"))
@@ -173,6 +212,19 @@ async def stale_action(callback: CallbackQuery) -> None:
     _, action, rid = callback.data.split(":", 2)
     rid = int(rid)
     base = callback.message.html_text
+    if action in ("show", "cancel"):
+        pending = _stale_pending.pop(rid, None)
+        if action == "cancel" or pending is None:
+            note = "✖️ отменено" if pending is not None else "⌛ запрос устарел — повторите /stale"
+            await callback.message.edit_text(base + f"\n\n{note}", reply_markup=None)
+            await callback.answer()
+            return
+        wanted = set(pending["ids"])   # строки с полем front — только из pending_behind_front()
+        rows = [row for row in db.pending_behind_front() if row["id"] in wanted]
+        await callback.message.edit_text(base + f"\n\n📋 карточек: {len(rows)}, решение по каждой 👇", reply_markup=None)
+        await callback.answer()
+        await _send_stale_cards(callback.message, rows, pending["online"])
+        return
     if action == "skip":
         await callback.message.edit_text(base + "\n\n<b>Решение:</b> ✔️ оставлена")
         await callback.answer()
