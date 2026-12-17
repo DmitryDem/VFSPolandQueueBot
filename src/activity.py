@@ -109,7 +109,8 @@ class Candidate:
     kinds: set[str] = field(default_factory=set)
     first: str = ""
     last: str = ""
-    passes: int = 0        # дошёл до даты постановки (events.queue_date)
+    passes: int = 0        # дошёл до даты постановки в НОВОЙ анкете (после start, не edit_start)
+    edits: int = 0         # дошёл до даты постановки при правке своей анкеты
     starts: int = 0
     saved: int = 0
     docs: set[str] = field(default_factory=set)
@@ -157,12 +158,19 @@ def scan_candidates(day: date, admins: set[int] = frozenset()) -> list[Candidate
                 c.docs.add(r["kind"][8:])
         elif r["kind"].startswith(("cb:qcity:", "cb:lcity:")):
             c.cities.add(r["kind"].split(":", 2)[2])
-    for r in db.events_between(a, b):
+    editing: set[int] = set()   # кто сейчас в режиме правки (последний вход — edit_start)
+    for r in db.events_between(a, b):   # ORDER BY id — хронологически
         c = cands.setdefault(r["user_id"], Candidate(r["user_id"]))
         if r["event"] == "queue_date":
-            c.passes += 1
+            if r["user_id"] in editing:
+                c.edits += 1
+            else:
+                c.passes += 1
         elif r["event"] == "start":
             c.starts += 1
+            editing.discard(r["user_id"])
+        elif r["event"] == "edit_start":
+            editing.add(r["user_id"])
         elif r["event"] in ("saved_new", "saved_edit"):
             c.saved += 1
         if not c.first or r["created_at"] < c.first:
@@ -212,12 +220,17 @@ async def candidate_card(bot: Bot, c: Candidate, chat_id: int) -> tuple[str, Inl
                   "administrator": "админ", "creator": "владелец"}.get(m.status, m.status)
     except Exception:
         pass
-    n_rep = len(db.reports_by_user(c.user_id))
+    reps = db.reports_by_user(c.user_id)
+    n_rep = len(reps)
+    if reps:
+        n_rep = f"{len(reps)} ({', '.join('#' + str(r['id']) for r in reps[:5])}" + (", …" if len(reps) > 5 else "") + ")"
     kinds = ", ".join(sorted(k for k in c.kinds if k != "msg")[:12])
     lines = [f"🔎 {name} — {member}, анкет: {n_rep}",
              f"{_fmt_local(c.first)}–{_fmt_local(c.last)} ({c.span_min} мин): действий {c.actions}, "
-             f"функций {len(c.families)}, стартов {c.starts}, до даты постановки {c.passes} раз, "
-             f"сохранений {c.saved}"]
+             f"функций {len(c.families)}, стартов {c.starts}, до даты постановки {c.passes} раз"
+             + (f" (+{c.edits} при правке своей)" if c.edits else "") + f", сохранений {c.saved}"]
+    if reps:
+        lines.append(f"Анкеты: <code>/who {c.user_id}</code>")
     if kinds:
         lines.append(f"Что трогал: {kinds}")
     if c.cities:

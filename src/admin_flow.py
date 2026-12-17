@@ -48,6 +48,7 @@ _VISA_ALIASES = {"c": ["C_OTHER"], "d": [k for k in VISA_TYPES if k.startswith("
 
 
 STALE_MAX_CARDS = 60          # больше карточек за раз не шлём — пусть уточнят фильтр
+WHO_USER_ID_MIN = 1_000_000   # /who <число>: меньше — номер анкеты, больше — user_id Telegram
 # подобранные /stale анкеты, ждущие подтверждения «Показать»: message_id сводки -> данные
 _stale_pending: dict[int, dict] = {}
 
@@ -514,14 +515,22 @@ async def cmd_unban(message: Message, command: CommandObject) -> None:
 
 @router.message(Command("who"))
 async def cmd_who(message: Message, command: CommandObject) -> None:
-    """Админ: /who 1497 — автор анкеты по номеру; /who @nick — все анкеты пользователя."""
+    """Админ: /who 1497 — автор анкеты по номеру; /who @nick — все анкеты пользователя;
+    /who 1229221773 — все анкеты по user_id (число ≥ 1 000 000 считается user_id, не номером анкеты)."""
     if not _is_admin(message.from_user.id):
         return
     arg = (command.args or "").strip()
     if not arg:
-        await message.answer("Использование: <code>/who 1497</code> (номер анкеты) или <code>/who @nick</code>")
+        await message.answer("Использование: <code>/who 1497</code> (номер анкеты), <code>/who @nick</code> "
+                             "или <code>/who 1229221773</code> (user_id)")
         return
-    if arg.lstrip("#").isdigit():
+    if arg.isdigit() and int(arg) >= WHO_USER_ID_MIN:
+        rows = db.reports_by_user(int(arg))
+        if not rows:
+            await message.answer(f"У пользователя <code>{arg}</code> анкет нет.")
+            return
+        await message.answer(f"Анкеты пользователя <code>{arg}</code>: <b>{len(rows)}</b>")
+    elif arg.lstrip("#").isdigit():
         row = db.get_report(int(arg.lstrip("#")))
         if row is None:
             await message.answer(f"Анкеты #{arg.lstrip('#')} нет (удалена?).")
