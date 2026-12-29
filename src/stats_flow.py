@@ -244,7 +244,8 @@ def _report_choice_kb(rows, action: str) -> InlineKeyboardMarkup:
 
 async def _forecast_entry(message: Message, state: FSMContext, user_id: int,
                           city: str | None = None, visa: str | None = None) -> None:
-    """Вход в «Мой прогноз»: 0 анкет → ручной ввод; 1 → сразу; >1 (мульти) → выбор."""
+    """Вход в «Мой прогноз»: 0 анкет → ручной ввод; анкеты с письмом не предлагаются;
+    1 активная → сразу; >1 активных → выбор; все с письмом → сообщение + ручной расчёт."""
     from src.report_flow import MULTI_REPORTS
 
     rows = db.reports_by_user(user_id) if MULTI_REPORTS else (
@@ -260,12 +261,23 @@ async def _forecast_entry(message: Message, state: FSMContext, user_id: int,
                 reply_markup=_city_kb("m"),
             )
         return
-    if len(rows) == 1:
-        await _forecast_from_report(message, rows[0])
+    active = [r for r in rows if not r["letter_date"]]
+    if not active:
+        n = len(rows)
+        await message.answer(
+            ("📌 По вашей анкете письмо уже пришло 🎉" if n == 1 else
+             f"📌 По всем вашим анкетам ({n}) письмо уже пришло 🎉") +
+            " Прогноз считать не по чему.\n\n"
+            "Если нужно прикинуть срок для другой даты постановки — можно посчитать вручную.",
+            reply_markup=_manual_kb(),
+        )
+        return
+    if len(active) == 1:
+        await _forecast_from_report(message, active[0])
         return
     await message.answer(
-        "У вас несколько анкет. По какой посчитать прогноз?",
-        reply_markup=_report_choice_kb(rows, "myr"),
+        "У вас несколько анкет без приглашения. По какой посчитать прогноз?",
+        reply_markup=_report_choice_kb(active, "myr"),
     )
 
 
