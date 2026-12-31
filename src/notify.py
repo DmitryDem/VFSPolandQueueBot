@@ -120,12 +120,13 @@ def _when(r) -> str:
     return _fmt(date.fromisoformat(r["queue_date"])) + (f" в {r['queue_time']}" if r["queue_time"] else "")
 
 
-def build_plan(today: date) -> tuple[list[PlanItem], dict[int, dict]]:
+def build_plan(today: date) -> tuple[list[PlanItem], dict[int, dict], list[int]]:
     """Решает, кому и что слать сегодня вечером. Синхронно, для запуска в потоке.
-    Возвращает (сообщения, обновления счётчиков без сообщения)."""
+    Возвращает (сообщения, обновления счётчиков без сообщения, подписчики без ожидающих анкет —
+    письмо отмечено или анкета удалена; их подписку снимаем)."""
     subs = db.notify_all()
     if not subs:
-        return [], {}
+        return [], {}, []
     tomorrow = today + timedelta(days=1)
     rows = db.reports_for_survival_times()
     indexes: dict[tuple[str, str], stats.PairIndex] = {}
@@ -140,10 +141,12 @@ def build_plan(today: date) -> tuple[list[PlanItem], dict[int, dict]]:
 
     plan: list[PlanItem] = []
     silent: dict[int, dict] = {}
+    done: list[int] = []
     for sub in subs:
         uid = sub["user_id"]
         pend = pending_reports(uid)
         if not pend:
+            done.append(uid)
             continue
         upd: dict = {}
         primary = pend[0]["id"]
@@ -214,14 +217,29 @@ def build_plan(today: date) -> tuple[list[PlanItem], dict[int, dict]]:
             plan.append(PlanItem(uid, kind, "\n\n".join(t for _, t in texts), upd))
         elif upd:
             silent[uid] = upd
-    return plan, silent
+    return plan, silent, done
+
+
+DONE_TEXT = ("🔕 Напоминания выключены: по вашим анкетам письмо уже отмечено, ожидающих анкет не осталось. "
+             "Спасибо, что отметили результат — это помогает прогнозам остальных.\n"
+             "Если встанете в очередь снова — заполните анкету (/report) и включите напоминания в меню бота.")
 
 
 async def run_once(bot: Bot, today: date | None = None) -> None:
     today = today or date.today()
-    plan, silent = await asyncio.to_thread(build_plan, today)
+    plan, silent, done = await asyncio.to_thread(build_plan, today)
     for uid, upd in silent.items():
         db.notify_set(uid, **upd)
+    finished = 0
+    for uid in done:   # письмо отмечено (или анкета удалена), ждать больше нечего — снимаем подписку
+        db.notify_delete(uid)
+        db.log_event(uid, "notify_done")
+        finished += 1
+        try:
+            await bot.send_message(uid, DONE_TEXT)
+        except Exception:
+            pass
+        await asyncio.sleep(0.1)
     sent = dropped = 0
     for item in plan:
         if not await in_group(bot, item.user_id):
@@ -243,7 +261,8 @@ async def run_once(bot: Bot, today: date | None = None) -> None:
         except Exception:
             log.exception("напоминание user=%s не отправлено", item.user_id)
         await asyncio.sleep(0.1)
-    log.info("Напоминания: подписчиков %d, отправлено %d, отписано %d", len(db.notify_all()) + dropped, sent, dropped)
+    log.info("Напоминания: подписчиков %d, отправлено %d, отписано %d, завершено (письмо получено) %d",
+             len(db.notify_all()) + dropped + finished, sent, dropped, finished)
 
 
 async def notify_loop(bot: Bot) -> None:
