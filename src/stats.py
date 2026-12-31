@@ -50,8 +50,10 @@ VISA_TERM_MIN = 3           # минимум анкет со сроком виз
 VISA_TERM_BUCKETS = [(29, "под поездку"), (45, "1 месяц"), (135, "3 месяца"),
                      (270, "полгода"), (450, "1 год"), (900, "2 года")]
 WAIT_CHART_MIN_EVENTS = 6   # минимум писем, чтобы город попал на график ожидания (город×тип)
-SLOT_MAX_HORIZON_DAYS = 45  # БУДУЩИЕ даты записи дальше этого от письма считаем ошибкой ввода
-                            # (было 21: в декабре 2026 из-за новогодних каникул слоты раздавали на 23–47 дн. вперёд)
+SLOT_MAX_HORIZON_DAYS = 21  # БУДУЩИЕ даты записи дальше этого от письма считаем ошибкой ввода
+SLOT_HOLIDAY_HORIZON_DAYS = 45  # …но для писем в новогодний период (ВЦ раздаёт слоты через каникулы:
+SLOT_HOLIDAY_FROM = (12, 1)     # в декабре 2026 — на 23–47 дн. вперёд). Окно по дате письма:
+SLOT_HOLIDAY_TO = (1, 15)       # (месяц, день) включительно, с переходом через Новый год
 SLOT_MIN_ANKETS = 2         # минимум анкет со слотами в волне, чтобы верить «записи до …»
 KM_FORECAST_MIN_EVENTS = 8  # минимум писем для KM-оценки в персональном прогнозе (город×тип)
 
@@ -75,6 +77,14 @@ BLUE = "#2a78d6"
 GREEN = "#008300"
 NEUTRAL = "#d8d7d3"
 GRID = "#e6e5e1"
+
+
+def slot_max_horizon(letter_date: date) -> int:
+    """Допустимый горизонт записи после письма: обычный или праздничный (письмо в окне НГ)."""
+    md = (letter_date.month, letter_date.day)
+    if md >= SLOT_HOLIDAY_FROM or md <= SLOT_HOLIDAY_TO:
+        return SLOT_HOLIDAY_HORIZON_DAYS
+    return SLOT_MAX_HORIZON_DAYS
 
 
 def _d(iso: str) -> date:
@@ -185,7 +195,7 @@ def collect(city: str, visa_type: str, today: date | None = None) -> Stats:
     month_completed: Counter = Counter()
     queue_dates: list[date] = []
     passport_waits: list[int] = []
-    slot_ends: dict[date, list[date]] = {}  # дата письма -> даты записи (в пределах SLOT_MAX_HORIZON_DAYS)
+    slot_ends: dict[date, list[date]] = {}  # дата письма -> даты записи (в пределах slot_max_horizon)
 
     for row in db.reports_for(city, visa_type):
         s.total += 1
@@ -221,11 +231,12 @@ def collect(city: str, visa_type: str, today: date | None = None) -> Stats:
                     h = (first_slot - ld).days
                     if h >= 0:
                         horizons.append((ld, h))
-                    # даты записи не раньше письма; будущие — не дальше SLOT_MAX_HORIZON_DAYS от письма
+                    # даты записи не раньше письма; будущие — не дальше slot_max_horizon(ld) от письма
                     # (защита от опечаток в месяце), уже прошедшие — принимаем как есть
+                    max_h = slot_max_horizon(ld)
                     ends = [_d(x) for pair in pairs for x in pair
                             if (_d(x) - ld).days >= 0
-                            and (_d(x) <= today or (_d(x) - ld).days <= SLOT_MAX_HORIZON_DAYS)]
+                            and (_d(x) <= today or (_d(x) - ld).days <= max_h)]
                     if ends:
                         slot_ends.setdefault(ld, []).append(max(ends))
                 except (ValueError, TypeError):
